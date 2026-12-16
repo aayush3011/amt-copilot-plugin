@@ -9,15 +9,21 @@
 //
 // The parsers follow the 0.8.1 canvas engine. Session files can be hundreds of megabytes, so
 // they are streamed, only the event types in use are parsed, and the picker offers the newest
-// sessions. Text gets the same credential and runtime-context filtering as live capture. AMT
-// accepts no client timestamps or metadata, so imported turns carry only role, content and source.
+// sessions. Text gets the same credential and runtime-context filtering as live capture. An imported
+// turn carries role, content and source, and the time of the session event it came from (occurred_at,
+// RFC 3339 with a time zone), so Memory House dates it as it was said; an event without a usable time
+// sends none. Live capture sends no times. A thread closes only when a client closes it, so once every
+// batch of a session is stored, the session's thread is closed (POST /threads/{id}/close), which is when
+// Memory House extracts its last turns and writes its open episode. A close that failed in the background
+// is closed again, under a new key, the next time the unchanged session is imported. Saved memories are not closed.
 import { createReadStream } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, join, posix, relative, sep } from 'node:path';
-import { sanitizeMessage } from '../hooks.mjs';
+import { isHarnessPrompt, sanitizeMessage } from '../hooks.mjs';
+import { CLOSE_ATTEMPTS, failedClose } from '../close.mjs';
 import { MemoryHouseError, safeError } from '../errors.mjs';
 
 export const IMPORT_LIMITS = Object.freeze({
@@ -35,8 +41,16 @@ const SOURCES = Object.freeze({
   claude: Object.freeze({ label: 'Claude Code', session: 'claude-code', memory: 'claude-code-memory' }),
 });
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const COPILOT_SESSION_EVENT = /"type"\s*:\s*"(?:session\.start|user\.message|assistant\.message)"/;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** A session event's own time as an RFC 3339 timestamp with a time zone, or undefined when it has none. */
+function eventTime(value) {
+  if (typeof value !== 'string' || !RFC3339.test(value)) return undefined;
+  const time = new Date(value);
+  return Number.isNaN(time.getTime()) ? undefined : time.toISOString();
+}
 
 export function importSource(value) {
   if (typeof value !== 'string' || !Object.hasOwn(SOURCES, value)) {
@@ -133,8 +147,10 @@ async function readCopilotSession(file, id) {
       startTime = String(data.startTime || event.timestamp || '');
       if (isObject(data.context)) cwd = String(data.context.cwd || '');
     } else if (event.type === 'user.message') {
-      if (typeof data.interactionId === 'string' && typeof data.content === 'string' && data.content.trim()) {
-        questions.set(data.interactionId, { role: 'user', content: data.content });
+      // Host text (autopilot prompts, the old cleanup prompt) is no question, so its replies find none to answer.
+      if (typeof data.interactionId === 'string' && typeof data.content === 'string' && data.content.trim()
+        && !isHarnessPrompt(data.content)) {
+        questions.set(data.interactionId, { role: 'user', content: data.content, at: eventTime(event.timestamp) });
       }
     } else if (event.type === 'assistant.message') {
       // The answer is the last assistant text in the interaction; an explicit final_answer wins.
@@ -143,13 +159,13 @@ async function readCopilotSession(file, id) {
       if (typeof data.content !== 'string' || !data.content.trim()) continue;
       const final = data.phase === 'final_answer';
       if (answers.get(interactionId)?.final && !final) continue;
-      answers.set(interactionId, { role: 'agent', content: data.content, final });
+      answers.set(interactionId, { role: 'agent', content: data.content, final, at: eventTime(event.timestamp) });
     }
   }
   const turns = [];
   for (const [interactionId, question] of questions) {
     const answer = answers.get(interactionId);
-    if (answer) turns.push({ question, response: { role: answer.role, content: answer.content } });
+    if (answer) turns.push({ question, response: { role: answer.role, content: answer.content, at: answer.at } });
   }
   return { session_id: id, start_time: startTime, cwd, turns };
 }
@@ -211,11 +227,12 @@ async function readClaudeSession(file, id) {
       // A user event with a list payload is a tool result, not a typed prompt.
       if (typeof message.content !== 'string') continue;
       if (question && response) turns.push({ question, response });
-      question = { role: 'user', content };
+      // Host text (autopilot prompts, the old cleanup prompt) is dropped with the reply that follows it.
+      question = isHarnessPrompt(content) ? null : { role: 'user', content, at: eventTime(event.timestamp) };
       response = null;
     } else if (question) {
       // Later assistant text in the same turn supersedes earlier partial answers.
-      response = { role: 'agent', content };
+      response = { role: 'agent', content, at: eventTime(event.timestamp) };
     }
   }
   if (question && response) turns.push({ question, response });
@@ -338,33 +355,82 @@ function* batches(items, maxItems, envelope) {
   if (chunk.length) yield envelope(chunk);
 }
 
+// A key derived from the exact batch makes an unchanged re-import replay instead of duplicating.
+const batchKey = body => `mh-import-${createHash('sha256').update(JSON.stringify(body)).digest('hex')}`;
+
 async function postMemory(gateway, body) {
-  // A key derived from the exact batch makes an unchanged re-import replay instead of duplicating.
-  const key = `mh-import-${createHash('sha256').update(JSON.stringify(body)).digest('hex')}`;
   const { data } = await gateway.json('/memory', {
-    method: 'POST', body, headers: { 'Idempotency-Key': key }, operation: 'import', timeoutMs: IMPORT_LIMITS.timeoutMs,
+    method: 'POST', body, headers: { 'Idempotency-Key': batchKey(body) }, operation: 'import', timeoutMs: IMPORT_LIMITS.timeoutMs,
   });
   return data;
 }
 
+/** Adds one batch's outcome to the totals. Returns whether the response confirms every one of its items stored. */
 function tally(result, field, sent, response) {
   result.batches += 1;
   const outcome = isObject(response) ? response.result : null;
   if (isObject(outcome) && Number.isSafeInteger(outcome.succeeded)) {
+    const failed = Number.isSafeInteger(outcome.failed) ? outcome.failed : 0;
+    const unknown = Number.isSafeInteger(outcome.unknown) ? outcome.unknown : 0;
     result[field] += outcome.succeeded;
-    result.failed += Number.isSafeInteger(outcome.failed) ? outcome.failed : 0;
-    result.unknown += Number.isSafeInteger(outcome.unknown) ? outcome.unknown : 0;
-  } else {
-    // Queued or still running: accepted for processing, not yet confirmed per item.
-    result[field] += sent;
+    result.failed += failed;
+    result.unknown += unknown;
+    return outcome.succeeded === sent && failed === 0 && unknown === 0;
+  }
+  // Queued or still running: accepted for processing, not yet confirmed per item.
+  result[field] += sent;
+  return false;
+}
+
+/**
+ * The key of an imported session's close. It comes from the thread and the exact batches sent, so importing
+ * an unchanged session again replays its close instead of queuing another, while a session that grew since
+ * is closed again: Memory House replays a key's request for 24 hours, and a close that replayed an older one
+ * would leave the new turns open. Each later `attempt` (after a close that failed) has a key of its own.
+ */
+const closeKey = (threadId, batchKeys, attempt = 0) =>
+  `mh-import-close-${createHash('sha256').update(JSON.stringify(attempt ? [threadId, batchKeys, attempt] : [threadId, batchKeys])).digest('hex')}`;
+
+/**
+ * Tells Memory House an imported session is over, so that it extracts the session's last turns and writes its
+ * open episode: a thread closes only when a client closes it, and an import sends no later turn to do it. Called
+ * only once every batch of the session is stored. It is best effort, as the turns are in either way: a failed
+ * close never fails the import, and a gateway without the route (404) is not asked again during this import.
+ *
+ * Memory House queues a close and finishes it in a job that can fail, and replays a failed request for its key
+ * for 24 hours. The import does not wait for the job, so it learns of a failure when the unchanged session is
+ * imported again: the close then replays as failed, and the session is closed under the next key, up to
+ * `CLOSE_ATTEMPTS` closes in all.
+ */
+async function closeSession(gateway, threadId, batchKeys, closing) {
+  if (!closing.supported || typeof gateway.client?.closeThread !== 'function') return;
+  for (let attempt = 0; attempt < CLOSE_ATTEMPTS; attempt++) {
+    try {
+      await gateway.client.closeThread(threadId, { idempotencyKey: closeKey(threadId, batchKeys, attempt) });
+      return;
+    } catch (error) {
+      // A close under this key failed earlier: the next one needs the next key. Any other failed close is final
+      // (extraction the gateway finishes itself, or a reset that made it moot), and so is any other error.
+      if (error?.requestFailure) {
+        if (failedClose(error.requestFailure.code).state === 'retry') continue;
+        return;
+      }
+      if (error?.status === 404) closing.supported = false;
+      return;
+    }
   }
 }
 
-/** Send the selected sessions' turns for extraction. Stops at the first failed request. */
+/**
+ * Send the selected sessions' turns for extraction, then close each session whose batches are all stored.
+ * Stops at the first failed request; a session whose batches failed, or came back unknown or unfinished, is
+ * not closed.
+ */
 export async function importSessions({ gateway, source, ids, roots }) {
   importSource(source);
   const wanted = selectedIds(ids);
   const result = { source, sessions: 0, messages: 0, skipped: 0, failed: 0, unknown: 0, batches: 0 };
+  const closing = { supported: true };
   try {
     const entries = new Map((await sessionFiles(source, roots)).map(entry => [entry.id, entry]));
     for (const id of wanted) {
@@ -376,16 +442,23 @@ export async function importSessions({ gateway, source, ids, roots }) {
       for (const turn of session.turns) {
         for (const message of [turn.question, turn.response]) {
           const content = sanitizeMessage(message.content);
-          if (content) items.push({ role: message.role, content, source: SOURCES[source].session });
-          else result.skipped += 1;
+          if (content) {
+            items.push({ role: message.role, content, source: SOURCES[source].session, ...(message.at ? { occurred_at: message.at } : {}) });
+          } else {
+            result.skipped += 1;
+          }
         }
       }
       if (!items.length) continue;
       result.sessions += 1;
       const threadId = `mh:import:${source}:${id}`;
+      const keys = [];
+      let stored = true;
       for (const body of batches(items, IMPORT_LIMITS.batchItems, chunk => ({ extract: true, thread_id: threadId, items: chunk }))) {
-        tally(result, 'messages', body.items.length, await postMemory(gateway, body));
+        keys.push(batchKey(body));
+        stored = tally(result, 'messages', body.items.length, await postMemory(gateway, body)) && stored;
       }
+      if (stored) await closeSession(gateway, threadId, keys, closing);
     }
   } catch (error) {
     return { ...result, error: safeError(error) };

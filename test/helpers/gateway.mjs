@@ -1,18 +1,26 @@
 import { createServer } from "node:http";
 
-const MEMORY_TYPES = ["fact", "episodic", "procedural"];
+// Listing and history also return insights, but only when a request names them; search accepts the first three.
+const MEMORY_TYPES = ["fact", "episodic", "procedural", "insight"];
+// content_contains is handled apart from these: a gateway before that filter refuses it by name.
 const LISTING_PARAMETERS = new Set(["page_size", "cursor", "memory_types", "include_superseded"]);
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const validThread = value => typeof value === "string" && value.trim() !== ""
   && Buffer.byteLength(value) <= 256 && !/[/\\?#\u0000-\u001f]/.test(value);
 
 // Mirrors the AMT request models behind the gateway: unknown fields are rejected, as with extra="forbid".
+// A turn's occurred_at is an RFC 3339 date-time with a time zone, 20 to 40 characters.
+const EVENT_TIME = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+const validEventTime = value => typeof value === "string" && value.length >= 20 && value.length <= 40
+  && EVENT_TIME.test(value) && !Number.isNaN(Date.parse(value));
+
 function validCapture(body) {
   return isObject(body) && Object.keys(body).every(key => ["extract", "thread_id", "items"].includes(key))
     && (body.extract === undefined || body.extract === true) && validThread(body.thread_id)
     && Array.isArray(body.items) && body.items.length >= 1 && body.items.length <= 50
-    && body.items.every(item => isObject(item) && Object.keys(item).every(key => ["role", "content", "source"].includes(key))
-      && ["user", "agent", "assistant"].includes(item.role) && typeof item.content === "string" && item.content.trim() !== "")
+    && body.items.every(item => isObject(item) && Object.keys(item).every(key => ["role", "content", "source", "occurred_at"].includes(key))
+      && ["user", "agent", "assistant"].includes(item.role) && typeof item.content === "string" && item.content.trim() !== ""
+      && (item.occurred_at === undefined || validEventTime(item.occurred_at)))
     && Buffer.byteLength(JSON.stringify(body)) <= 256 * 1024;
 }
 
@@ -26,6 +34,24 @@ function validSearch(body) {
 // because memories are extracted from turns.
 function validInsertion(body) {
   return validCapture(body) && body.extract === true;
+}
+
+// A close job as the gateway reports it. A job finishes when it is first read: it succeeds, fails with an error code,
+// or, for the outcome "running", never finishes. The replay of a request for the same Idempotency-Key reports the
+// job as it is, with replayed: true.
+function closeRecord(job, replayed = false) {
+  const base = { request_id: job.request_id, kind: "close_thread", ...(replayed ? { replayed: true } : {}) };
+  if (!job.read) return { ...base, status: "queued" };
+  if (job.outcome === "running") return { ...base, status: "running" };
+  if (job.outcome === "succeeded") return { ...base, status: "succeeded", result: { counts: { episodes: 1 } } };
+  return { ...base, status: "failed", error: { code: job.outcome, message: "fixture-provider-secret" } };
+}
+
+// How the gateway answers a request, as an HTTP status: a failed request is an error, but its record is the body.
+function closeHttpStatus(record) {
+  if (record.status === "succeeded") return 200;
+  if (record.status !== "failed") return 202;
+  return record.error.code === "deadline_exceeded" ? 504 : 503;
 }
 
 export async function mockGateway(t, options = {}) {
@@ -50,6 +76,8 @@ export async function mockGateway(t, options = {}) {
     failContent: null,
     listingStatus: 200,
     listingResponse: null,
+    // Whether the listing knows content_contains; false is the gateway before that filter, which refuses it with 422.
+    contentSearch: true,
     cursors: new Map(),
     whoami: { principal: "user:fixture", tenant_id: "tenant-fixture", agent_id: null, groups: [], roles: [], read_spaces: ["user:fixture"] },
     whoamiStatus: 200,
@@ -58,6 +86,15 @@ export async function mockGateway(t, options = {}) {
     spaceStatus: 200,
     insertions: [],
     insertStatus: null,
+    // POST /threads/{thread_id}/close: 202 with a close_thread job, or this status. 404 is a gateway without the route.
+    closes: [],
+    closeStatus: 202,
+    // The close jobs by request ID, and how each new one ends: the next of closeOutcomes (an error code that fails
+    // it, "succeeded", or "running"), "succeeded" when none is left. GET /threads/{thread_id}/close/{request_id} reads
+    // a job and finishes it; false is a gateway without that route.
+    closeJobs: new Map(),
+    closeOutcomes: [],
+    closeStatusRoute: true,
     idempotent: new Map(),
     reconciles: 0,
     telemetry: { available: true, enrolled: true, state: "default_on", epoch: 0, notice_version: null,
@@ -112,14 +149,22 @@ export async function mockGateway(t, options = {}) {
       if (state.listingStatus !== 200) return send(state.listingStatus, { error: "fixture-provider-secret" });
       const pageSize = url.searchParams.has("page_size") ? Number(url.searchParams.get("page_size")) : 10;
       const types = url.searchParams.getAll("memory_types");
-      if ([...url.searchParams.keys()].some(key => !LISTING_PARAMETERS.has(key))
-        || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 50 || types.some(type => !MEMORY_TYPES.includes(type))) {
+      // A gateway without content_contains refuses it by name, as the real one refuses any unknown query field.
+      if (url.searchParams.has("content_contains") && !state.contentSearch) {
+        return send(422, { type: "about:blank", status: 422, code: "invalid_request",
+          errors: [{ loc: ["query", "content_contains"], type: "extra_forbidden", msg: "Extra inputs are not permitted" }] });
+      }
+      const search = url.searchParams.get("content_contains");
+      if ([...url.searchParams.keys()].some(key => !LISTING_PARAMETERS.has(key) && key !== "content_contains")
+        || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 50 || types.some(type => !MEMORY_TYPES.includes(type))
+        || (search !== null && (!search.trim() || [...search.trim()].length > 4096))) {
         return send(422, { code: "invalid_request" });
       }
       if (state.listingResponse !== null) return send(200, state.listingResponse);
       const superseded = url.searchParams.get("include_superseded") === "true";
+      const needle = search === null ? null : search.trim().toLowerCase();
       // Like AMT, a cursor is valid only with the page size and filters that produced it.
-      const binding = JSON.stringify([pageSize, [...new Set(types)].sort(), superseded]);
+      const binding = JSON.stringify([pageSize, [...new Set(types)].sort(), superseded, needle]);
       let offset = 0;
       if (url.searchParams.has("cursor")) {
         const position = state.cursors.get(url.searchParams.get("cursor"));
@@ -127,7 +172,8 @@ export async function mockGateway(t, options = {}) {
         offset = position.offset;
       }
       const matching = state.memories.filter(item =>
-        (!types.length || types.includes(item.memory_type ?? item.type)) && (superseded || !item.superseded_by));
+        (!types.length || types.includes(item.memory_type ?? item.type)) && (superseded || !item.superseded_by)
+        && (needle === null || String(item.content ?? "").toLowerCase().includes(needle)));
       const items = matching.slice(offset, offset + pageSize);
       let cursor = null;
       if (offset + pageSize < matching.length) {
@@ -330,6 +376,33 @@ export async function mockGateway(t, options = {}) {
       const status = state.captureStatus;
       if (key) state.idempotent.set(key, { raw, status, value });
       return send(status, value);
+    }
+    const close = /^\/inference\/memory\/threads\/([^/]+)\/close$/.exec(path);
+    if (close && req.method === "POST") {
+      if (state.closeStatus !== 202) return send(state.closeStatus, state.closeStatus === 404 ? { error: "not_found" } : { error: "unavailable" });
+      // The route takes no body, and replays the request for a repeated key, a failed one too.
+      if (raw) return send(422, { code: "invalid_request" });
+      const key = req.headers["idempotency-key"];
+      if (key !== undefined && (typeof key !== "string" || !key || key.length > 256)) return send(422, { code: "invalid_request" });
+      const replay = key && state.closeJobs.get(state.idempotent.get(`close:${key}`));
+      if (replay) {
+        const record = closeRecord(replay, true);
+        return send(closeHttpStatus(record), record);
+      }
+      state.closes.push({ thread_id: decodeURIComponent(close[1]), key });
+      const job = { request_id: `fixture-close-${state.closes.length}`, thread_id: decodeURIComponent(close[1]), read: false,
+        outcome: state.closeOutcomes.shift() ?? "succeeded" };
+      state.closeJobs.set(job.request_id, job);
+      if (key) state.idempotent.set(`close:${key}`, job.request_id);
+      return send(202, closeRecord(job));
+    }
+    const closeJob = /^\/inference\/memory\/threads\/([^/]+)\/close\/([^/]+)$/.exec(path);
+    if (closeJob && req.method === "GET") {
+      if (!state.closeStatusRoute) return send(404, { error: "not_found" });
+      const job = state.closeJobs.get(decodeURIComponent(closeJob[2]));
+      if (!job || job.thread_id !== decodeURIComponent(closeJob[1])) return send(404, { code: "request_not_found" });
+      job.read = true;
+      return send(200, closeRecord(job));
     }
     if (path === "/inference/memory/reconcile" && req.method === "POST") {
       if (!isObject(body) || Object.keys(body).some(key => key !== "recent_k")) return send(422, { code: "invalid_request" });

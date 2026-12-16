@@ -6,6 +6,12 @@
 // monotonic sequence number, so a thread's turns are always sent in the order they were queued.
 // The batch a conversation is sending is recorded first (sending-<thread>.json), so a retry resends
 // exactly that batch.
+// A prompt that capture drops as host text leaves a content-free mark (skip-reply-<thread>.json), so the
+// reply to it is dropped too.
+// A conversation's end (session end) is queued behind its turns as a close entry. The sender closes the
+// conversation only once every turn before it was delivered, and not at all if one was dropped. The gateway
+// finishes a close in a job that can fail, so an accepted close stays queued, naming its request, until a later
+// run reads the job's result; a close that failed is asked for again under a new key.
 // Each turn is bound to the signed-in account (see client.captureIdentity) and sent only for it.
 // Turn text is encrypted with the same OS-protected device key as the sign-in cache, and files
 // use the state directory's owned-directory, no-follow and atomic-write protections.
@@ -18,6 +24,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { CLOSE_ATTEMPTS, REQUEST_ID, closeState, failedClose } from './close.mjs';
 import { atomicJson, ensureDirectory, owned, readState, sameFile } from './state.mjs';
 
 export const QUEUE_LIMITS = Object.freeze({
@@ -38,11 +45,18 @@ export const QUEUE_LIMITS = Object.freeze({
   // A turn is dropped once its requests finished as failed under this many keys, over at least this long.
   failedTurnKeys: 2,
   failedTurnMs: 60 * 60 * 1000,
+  // A reply mark ends at the conversation's next prompt; this only bounds one whose reply never came.
+  replyMarkMs: 60 * 60 * 1000,
+  replyMarks: 64,
 });
 
 const DIRECTORY = 'capture-queue';
 const MANIFEST = /^sending-([a-f\d]{64})\.json$/;
+// A conversation's mark that the reply to its latest prompt is not captured, because the prompt was host text.
+const REPLY_MARK = /^skip-reply-([a-f\d]{64})\.json$/;
 const KEY = /^mh-capture-[a-f\d]{64}$/;
+// The kind and role of a queue entry that ends a conversation instead of carrying a turn.
+const CLOSE = 'close';
 // A random suffix keeps two writers from ever sharing a file name, even if both hold a reclaimed lock.
 const ENTRY = /^(\d{16})-[a-f\d]{8}\.json$/;
 const STAGING = /^\..+\.write$/;
@@ -179,6 +193,12 @@ async function listEntries(directory) {
 
 const expired = (seq, now) => seq < now - QUEUE_LIMITS.maxAgeMs || seq > now + QUEUE_LIMITS.maxAgeMs;
 
+// A close entry's progress: closeCount, how many closes were asked for it, each under its own key, and closeId,
+// the request of the latest one, which the gateway accepted and is finishing.
+const validClosing = header => (header.closeCount === undefined && header.closeId === undefined)
+  || (header.kind === CLOSE && Number.isSafeInteger(header.closeCount) && header.closeCount >= 1 && header.closeCount <= CLOSE_ATTEMPTS
+    && (header.closeId === undefined || (typeof header.closeId === 'string' && REQUEST_ID.test(header.closeId))));
+
 /** The header, null when the file can never be used, or undefined when it vanished. I/O errors throw. */
 async function readHeader(path) {
   let raw;
@@ -192,11 +212,13 @@ async function readHeader(path) {
   try {
     const header = JSON.parse(raw);
     // failedRequests: how many requests with this turn finished as failed, each under its own key;
-    // firstFailedAt: when the first of them did.
+    // firstFailedAt: when the first of them did. kind: 'close' marks the end of a conversation, which holds no turn.
     return isObject(header) && header.version === 1 && HEX.test(header.gateway) && HEX.test(header.thread)
       && typeof header.account === 'string' && HEX.test(header.account) && isObject(header.sealed)
+      && (header.kind === undefined || header.kind === CLOSE)
       && ((header.failedRequests === undefined && header.firstFailedAt === undefined)
         || (Number.isSafeInteger(header.failedRequests) && header.failedRequests >= 1 && Number.isFinite(header.firstFailedAt)))
+      && validClosing(header)
       ? header : null;
   } catch {
     return null;
@@ -253,10 +275,30 @@ export async function enqueueTurns({
       || typeof turn.content !== 'string' || !turn.content.trim() || Buffer.byteLength(turn.content) > QUEUE_LIMITS.contentBytes)) {
     throw queueError('invalid-turn');
   }
+  return enqueueEntries({ stateDir, gatewayBase, protection, account, threadId, entries: turns, clock, confirm });
+}
+
+/**
+ * Queue the end of a conversation, behind every turn already queued for it. The sender closes the
+ * conversation only after those turns were delivered, so Memory House extracts them and writes the
+ * conversation's open episode without waiting for the idle gap.
+ */
+export async function enqueueClose({ stateDir, gatewayBase, protection, account, threadId, clock = Date.now, confirm }) {
+  if (typeof stateDir !== 'string' || typeof gatewayBase !== 'string' || typeof threadId !== 'string' || !threadId
+    || typeof account !== 'string' || !HEX.test(account)) {
+    throw queueError('invalid-close');
+  }
+  return enqueueEntries({ stateDir, gatewayBase, protection, account, threadId, entries: [{ role: CLOSE }], clock, confirm });
+}
+
+async function enqueueEntries({ stateDir, gatewayBase, protection, account, threadId, entries: items, clock, confirm }) {
   const thread = threadKey(gatewayBase, threadId);
-  const records = await Promise.all(turns.map(async ({ role, content }) => ({
-    version: 1, gateway: hash(gatewayBase), thread, account,
-    sealed: await protection.protect(JSON.stringify({ id: randomUUID(), gateway: gatewayBase, thread_id: threadId, account, role, content })),
+  const records = await Promise.all(items.map(async item => ({
+    version: 1, gateway: hash(gatewayBase), thread, account, ...(item.role === CLOSE ? { kind: CLOSE } : {}),
+    sealed: await protection.protect(JSON.stringify({
+      id: randomUUID(), gateway: gatewayBase, thread_id: threadId, account, role: item.role,
+      ...(item.role === CLOSE ? {} : { content: item.content }),
+    })),
   })));
   const sizes = records.map(record => Buffer.byteLength(`${JSON.stringify(record)}\n`));
   if (sizes.some(size => size > QUEUE_LIMITS.entryBytes)) throw queueError('entry-size');
@@ -316,6 +358,76 @@ export function enqueueTurn({ role, content, ...options }) {
   return enqueueTurns({ ...options, turns: [{ role, content }] });
 }
 
+const replyMarkPath = (directory, thread) => join(directory, `skip-reply-${thread}.json`);
+const validReplyMark = (mark, now) => isObject(mark) && mark.version === 1 && Number.isFinite(mark.at)
+  && Math.abs(now - mark.at) <= QUEUE_LIMITS.replyMarkMs;
+
+/** A reply mark's contents: undefined when the file is missing, null when it is damaged. */
+async function readReplyMark(path) {
+  let raw;
+  try {
+    raw = await readState(path, 1024);
+  } catch (error) {
+    if (error?.code === 'STATE_IO_ERROR') throw queueError('io');
+    return null;
+  }
+  if (raw === null) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function conversationOf({ stateDir, gatewayBase, threadId }) {
+  if (typeof stateDir !== 'string' || !stateDir || typeof gatewayBase !== 'string' || typeof threadId !== 'string' || !threadId) {
+    throw queueError('invalid-conversation');
+  }
+  return threadKey(gatewayBase, threadId);
+}
+
+/**
+ * Remember that a conversation's latest prompt was host text that capture dropped, so the reply to it
+ * is dropped too. The mark holds no content. It ends with the conversation's next prompt, or after an
+ * hour, so a reply that never comes cannot swallow a later one.
+ */
+export async function markSkippedReply({ clock = Date.now, ...conversation }) {
+  const thread = conversationOf(conversation);
+  const directory = await secureDirectory(conversation.stateDir);
+  const now = clock();
+  const marks = [];
+  for (const name of await readdir(directory)) {
+    if (!REPLY_MARK.test(name) || name === `skip-reply-${thread}.json`) continue;
+    const path = join(directory, name);
+    const mark = await readReplyMark(path);
+    if (mark === undefined) continue;
+    if (validReplyMark(mark, now)) marks.push({ path, at: mark.at });
+    else await discard(path);
+  }
+  marks.sort((a, b) => a.at - b.at);
+  for (const { path } of marks.slice(0, Math.max(0, marks.length - (QUEUE_LIMITS.replyMarks - 1)))) await discard(path);
+  await atomicJson(replyMarkPath(directory, thread), { version: 1, at: now });
+}
+
+/** Whether the conversation's latest prompt was dropped host text. Asking ends the mark. */
+export async function takeSkippedReply({ clock = Date.now, ...conversation }) {
+  const thread = conversationOf(conversation);
+  const directory = await existingDirectory(conversation.stateDir);
+  if (!directory) return false;
+  const path = replyMarkPath(directory, thread);
+  const mark = await readReplyMark(path);
+  if (mark === undefined) return false;
+  await discard(path);
+  return validReplyMark(mark, clock());
+}
+
+/** End the conversation's reply mark, as a prompt that capture keeps or drops for another reason does. */
+export async function clearSkippedReply(conversation) {
+  const thread = conversationOf(conversation);
+  const directory = await existingDirectory(conversation.stateDir);
+  if (directory) await discard(replyMarkPath(directory, thread));
+}
+
 async function entryNames(directory) {
   try {
     return (await readdir(directory)).filter(name => ENTRY.test(name));
@@ -342,7 +454,7 @@ export async function clearCaptureQueue(stateDir) {
       if (MANIFEST.test(name)) await discard(join(directory, name));
     }
     for (const name of await readdir(directory)) {
-      if (ENTRY.test(name) || STAGING.test(name) || name === 'status.json' || name === FORCE_REQUEST) await discard(join(directory, name));
+      if (ENTRY.test(name) || STAGING.test(name) || REPLY_MARK.test(name) || name === 'status.json' || name === FORCE_REQUEST) await discard(join(directory, name));
     }
   } finally {
     await lock.release();
@@ -465,8 +577,10 @@ export async function startCaptureFlush({
   return true;
 }
 
-// Failures that only one conversation's requests meet; any other failure would meet them all.
-const CONVERSATION_FAILURES = new Set(['server', 'conflict', 'finished', 'unfinished']);
+// Failures that only one conversation's requests meet; any other failure would meet them all. `closing` is
+// no failure: a close the gateway accepted has not finished, so its conversation is looked at again after
+// the usual wait (the others are not held up).
+const CONVERSATION_FAILURES = new Set(['server', 'conflict', 'finished', 'unfinished', 'closing']);
 
 function sendFailure(error) {
   const status = error?.status ?? error?.statusCode;
@@ -513,10 +627,13 @@ async function openEntry(entry, context) {
   }
   try {
     const turn = JSON.parse(text);
+    const closing = entry.header.kind === CLOSE;
     if (isObject(turn) && typeof turn.id === 'string' && TURN_ID.test(turn.id) && turn.gateway === gatewayBase
       && turn.account === account && typeof turn.thread_id === 'string'
-      && threadKey(gatewayBase, turn.thread_id) === entry.header.thread && ['user', 'agent'].includes(turn.role)
-      && typeof turn.content === 'string' && turn.content.trim() && Buffer.byteLength(turn.content) <= QUEUE_LIMITS.contentBytes) {
+      && threadKey(gatewayBase, turn.thread_id) === entry.header.thread
+      && (closing ? turn.role === CLOSE && turn.content === undefined
+        : ['user', 'agent'].includes(turn.role) && typeof turn.content === 'string' && turn.content.trim()
+          && Buffer.byteLength(turn.content) <= QUEUE_LIMITS.contentBytes)) {
       return turn;
     }
   } catch {
@@ -591,6 +708,21 @@ async function recordFailure(directory, thread, key, batch, stored, clock) {
 }
 
 /**
+ * Note on a close entry which request the gateway accepted for it and how many closes were asked for. Done
+ * under the queue lock, replacing the entry's file. Returns false when the entry is gone, as after a sign-out.
+ */
+async function recordClose(directory, entry, fields, clock) {
+  return withQueueLock(directory, clock, async () => {
+    const current = await inspect(entry.path);
+    if (!current || !sameFile(current, entry.stat)) return false;
+    entry.header = { ...entry.header, ...fields };
+    await atomicJson(entry.path, entry.header);
+    entry.stat = await lstat(entry.path);
+    return true;
+  });
+}
+
+/**
  * What an answered request did with the batch's turns. The engine finishes it as succeeded; as partial
  * (207), when some turns were stored and the others failed or their outcome is unknown; or not yet
  * (202), while another attempt with the same key is still running. `stored` holds the positions that
@@ -636,16 +768,111 @@ async function deliver(context, batch, key) {
   return answer;
 }
 
+/**
+ * Take the end of a conversation one step further: send its close, or read what became of the one the gateway
+ * accepted. The gateway answers a close at once and finishes it in a job that can still fail, and it replays a
+ * request's result for its key, a failure too, so a failed close needs a new key. An accepted close therefore
+ * stays queued, its request named in its header, until a later run reads the job's status. One that failed, or
+ * whose record the gateway no longer keeps, is asked for again under the next key, up to `CLOSE_ATTEMPTS`
+ * closes in all. A gateway without the route answers 404, which is not tried again: the conversation then ends
+ * by its idle gap, as it did before.
+ *
+ * Returns `closed` (done, or only the gateway's own sweeper has work left), `requested` (the gateway accepted a
+ * close) or `pending` (an accepted close has not finished), the reason the entry is dropped (`unsupported`,
+ * `rejected`, `superseded`, `unverifiable`, `gave-up`), or the class of a failure that keeps the entry for the
+ * next run.
+ */
+async function advanceClose(context, entry) {
+  const { client, account, directory, clock, log, summary } = context;
+  if (typeof client.closeThread !== 'function') return 'unsupported';
+  const thread = entry.turn.thread_id;
+  // The keys come from the entry, so a retry, or a sender stopped after the gateway accepted a close, replays it.
+  const keyBase = `mh-close-${hash(entry.turn.id)}`;
+  const { closeId } = entry.header;
+  let attempts = entry.header.closeCount ?? 0;
+  const noteRetryAfter = error => {
+    if (Number.isFinite(error?.retryAfterSeconds)) {
+      context.retryAfterMs = Math.max(context.retryAfterMs ?? 0, error.retryAfterSeconds * 1000);
+    }
+  };
+  if (closeId) {
+    if (typeof client.closeThreadStatus !== 'function') return 'unverifiable';
+    let read;
+    try {
+      read = closeState(await client.closeThreadStatus(thread, closeId, { binding: account }));
+    } catch (error) {
+      if ((error?.status ?? error?.statusCode) === 404) {
+        // The gateway keeps a request for 24 hours. One it no longer knows may or may not have finished, so ask
+        // again. A 404 without that problem is a gateway that has no status route.
+        if (error.problem !== 'request_not_found') return 'unverifiable';
+        read = { state: 'retry', code: 'request_not_found' };
+      } else {
+        // Whatever the failure, the gateway already accepted the close: the status is read again later, and a
+        // run is stopped only by what the conversation's own turns meet, so an unreadable status, such as a
+        // 403 on this route alone, never holds up the queue.
+        const outcome = sendFailure(error);
+        noteRetryAfter(error);
+        log(`capture:queue:close-status-failed:${outcome}`);
+        return outcome === 'rejected' ? 'unverifiable' : 'pending';
+      }
+    }
+    if (read.state === 'done') return 'closed';
+    if (read.state === 'pending') return 'pending';
+    if (read.state === 'moot') return 'superseded';
+    if (read.state === 'unknown') return 'unverifiable';
+    log(`capture:queue:close-failed:${read.code ?? 'unknown'}`);
+  }
+  for (; attempts < CLOSE_ATTEMPTS; attempts++) {
+    const key = attempts ? `${keyBase}-${attempts}` : keyBase;
+    let accepted;
+    try {
+      accepted = await client.closeThread(thread, { idempotencyKey: key, binding: account });
+    } catch (error) {
+      if (error?.requestFailure) {
+        // A close under this key ran before, such as one this sender sent before it stopped, and failed: the
+        // gateway replays that result, so the next close needs the next key.
+        const failure = failedClose(error.requestFailure.code);
+        if (failure.state === 'done') return 'closed';
+        if (failure.state === 'moot') return 'superseded';
+        log(`capture:queue:close-failed:${failure.code ?? 'unknown'}`);
+        continue;
+      }
+      if ((error?.status ?? error?.statusCode) === 404) return 'unsupported';
+      const outcome = sendFailure(error);
+      if (outcome === 'delivered') {
+        summary.closed += 1;
+        return 'closed';
+      }
+      noteRetryAfter(error);
+      return outcome;
+    }
+    summary.closed += 1;
+    const id = isObject(accepted) && typeof accepted.request_id === 'string' && REQUEST_ID.test(accepted.request_id)
+      ? accepted.request_id : null;
+    // A close with no request to follow, as an older gateway answers, or one that finished already, is done.
+    if (!id || closeState(accepted).state === 'done') return 'closed';
+    if (!await recordClose(directory, entry, { closeId: id, closeCount: attempts + 1 }, clock)) return 'closed';
+    log('capture:queue:close-requested');
+    return 'requested';
+  }
+  return 'gave-up';
+}
+
 /** Send one conversation's turns in order. Returns why it stopped early, or null when it is done. */
 async function sendThread(queue, context) {
   const { directory, lease, clock, log, summary, manifests } = context;
   const thread = queue[0].header.thread;
+  // Whether a turn of this conversation was dropped undelivered, which leaves it to end by its idle gap.
+  let lost = false;
+  // Whether a close that the gateway accepted was left in the queue, for a later run to read its result.
+  let parked = false;
   const remove = entry => {
     const index = queue.indexOf(entry);
     if (index >= 0) queue.splice(index, 1);
   };
   const dropped = (count, reason) => {
     summary.dropped += count;
+    lost ||= count > 0;
     for (let index = 0; index < count; index++) log(`capture:queue:dropped:${reason}`);
   };
   const settle = async (batch, outcome) => {
@@ -665,6 +892,48 @@ async function sendThread(queue, context) {
     return gone.length + stored.size < batch.length;
   };
   while (queue.length) {
+    // The end of the conversation comes after its turns: when it heads the queue, every turn before it
+    // was delivered or dropped. It is sent only if none was dropped, and never retried once refused.
+    if (queue[0].header.kind === CLOSE) {
+      const entry = queue[0];
+      const finish = async reason => {
+        await discard(entry.path);
+        remove(entry);
+        if (reason) log(`capture:queue:close-dropped:${reason}`);
+      };
+      // A close that was asked for already stays, whatever became of the conversation's later turns.
+      if (lost && !entry.header.closeCount) {
+        await finish('dropped-turns');
+        continue;
+      }
+      if (!entry.turn) {
+        try {
+          entry.turn = await openEntry(entry, context);
+        } catch (error) {
+          if (error.reason !== 'unreadable') return error.reason ?? 'protection';
+          await finish('unreadable');
+          continue;
+        }
+      }
+      await lease.touch();
+      const outcome = await advanceClose(context, entry);
+      if (outcome === 'closed') {
+        await finish();
+        continue;
+      }
+      if (outcome === 'requested' || outcome === 'pending') {
+        // Its file stays, so that a later run reads the job's result, while the later turns go on.
+        remove(entry);
+        parked = true;
+        continue;
+      }
+      if (['unsupported', 'rejected', 'superseded', 'unverifiable', 'gave-up'].includes(outcome)) {
+        await finish(outcome);
+        continue;
+      }
+      // Any other failure keeps the entry, so the next run takes the same step again.
+      return outcome;
+    }
     // A batch recorded by an interrupted run is resent exactly, with its key, before anything newer.
     // A turn whose request failed is retried alone; other turns are batched up to the limits.
     const recorded = manifests.get(thread);
@@ -674,7 +943,7 @@ async function sendThread(queue, context) {
     else if (queue[0].header.failedRequests) window = queue.slice(0, 1);
     else {
       for (const entry of queue) {
-        if (window.length >= QUEUE_LIMITS.batchItems || entry.header.failedRequests) break;
+        if (window.length >= QUEUE_LIMITS.batchItems || entry.header.failedRequests || entry.header.kind === CLOSE) break;
         window.push(entry);
       }
     }
@@ -745,7 +1014,7 @@ async function sendThread(queue, context) {
       return result;
     }
   }
-  return null;
+  return parked ? 'closing' : null;
 }
 
 /**
@@ -830,7 +1099,9 @@ async function sendQueued(context) {
   if (discarded) log(`capture:queue:discarded:${discarded}`);
   summary.dropped += discarded;
   for (const [thread, manifest] of [...manifests]) {
-    const queue = threads.get(thread) ?? [];
+    // A close that was asked for stays at the head of its conversation's queue, ahead of the turns of a
+    // conversation that resumed, and belongs to no batch.
+    const queue = (threads.get(thread) ?? []).filter(entry => !entry.header.closeCount);
     // A record that no longer heads its thread's queue cannot be resent as it was.
     if (!manifest.files.every((name, index) => queue[index]?.name === name)) await dropManifest(thread);
   }
@@ -845,12 +1116,13 @@ async function sendQueued(context) {
     run.attempted.add(thread);
     sendContext.retryAfterMs = 0;
     const failure = await sendThread(queue, sendContext);
-    if (!queue.length) queued.delete(thread);
+    // A close waiting for its job keeps its conversation queued, so that the wait below is recorded.
+    if (!queue.length && failure !== 'closing') queued.delete(thread);
     if (!failure) continue;
     const wait = { error: failure, retryAfterMs: sendContext.retryAfterMs };
     if (CONVERSATION_FAILURES.has(failure)) {
       // Only this conversation waits; the others are still sent in this run.
-      summary.error ??= failure;
+      if (failure !== 'closing') summary.error ??= failure;
       run.failed.set(thread, wait);
       log(`capture:queue:conversation-retry-later:${failure}`);
       continue;
@@ -872,7 +1144,7 @@ async function sendQueued(context) {
  */
 export async function flushCaptures({ client, stateDir = client?.config?.stateDir, gatewayBase = client?.config?.gatewayBase,
   protectionFor, clock = Date.now, log = () => {}, relaunch, force = false } = {}) {
-  const summary = { sent: 0, dropped: 0, error: null, busy: false, generation: null };
+  const summary = { sent: 0, dropped: 0, closed: 0, error: null, busy: false, generation: null };
   if (typeof stateDir !== 'string' || typeof gatewayBase !== 'string' || typeof client?.capture !== 'function'
     || typeof protectionFor !== 'function') return summary;
   let directory;

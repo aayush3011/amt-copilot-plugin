@@ -6,7 +6,8 @@ import { lstat, mkdir, readFile, readdir, rm, symlink, utimes, writeFile } from 
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
-  QUEUE_LIMITS, clearCaptureQueue, conversationKey, enqueueTurn, enqueueTurns, flushCaptures, queueDirectory, startCaptureFlush,
+  QUEUE_LIMITS, clearCaptureQueue, clearSkippedReply, conversationKey, enqueueClose, enqueueTurn, enqueueTurns, flushCaptures, markSkippedReply,
+  queueDirectory, startCaptureFlush, takeSkippedReply,
 } from '../src/capture-queue.mjs';
 
 const gatewayBase = 'https://memory.example.test';
@@ -26,27 +27,48 @@ async function setup(t) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const stateDir = join(dir, 'state');
   const requests = [];
+  // Every request in the order it was made, turns as `capture:<thread>`, ends as `close:<thread>` and reads of a
+  // close's result as `status:<thread>`.
+  const events = [];
+  const closes = [];
+  const statuses = [];
   let identity = { binding: account, generation, tenantId: 'fixture-tenant', accountBound: true };
   let respond = async () => ({ status: 'succeeded' });
+  let respondToClose = async () => ({ request_id: 'fixture-close', kind: 'close_thread', status: 'queued' });
+  let respondToStatus = async (_thread, requestId) => ({ request_id: requestId, kind: 'close_thread', status: 'succeeded' });
   const client = {
     config: { stateDir, gatewayBase },
     async captureIdentity() { return identity; },
     async capture(turn, options) {
       requests.push({ thread: turn.thread_id, items: turn.items.map(item => `${item.role}:${item.content}`), ...options });
+      events.push(`capture:${turn.thread_id}`);
       return respond(turn, options);
+    },
+    async closeThread(threadId, options) {
+      closes.push({ thread: threadId, ...options });
+      events.push(`close:${threadId}`);
+      return respondToClose(threadId, options);
+    },
+    async closeThreadStatus(threadId, requestId, options) {
+      statuses.push({ thread: threadId, requestId, ...options });
+      events.push(`status:${threadId}`);
+      return respondToStatus(threadId, requestId, options);
     },
   };
   const add = (threadId, role, content, extra = {}) => enqueueTurn({
     stateDir, gatewayBase, protection: sealing, account, threadId, role, content, ...extra,
   });
+  const close = (threadId, extra = {}) => enqueueClose({ stateDir, gatewayBase, protection: sealing, account, threadId, ...extra });
   const flush = (extra = {}) => flushCaptures({ client, protectionFor: () => sealing, ...extra });
   const files = async () => {
     try { return (await readdir(queueDirectory(stateDir))).filter(name => /^\d{16}-[a-f\d]{8}\.json$/.test(name)).sort(); }
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   };
   return {
-    dir, stateDir, client, requests, add, flush, files,
+    dir, stateDir, client, requests, events, closes, statuses, add, close, flush, files,
     respondWith(handler) { respond = handler; },
+    respondToClose(handler) { respondToClose = handler; },
+    respondToStatus(handler) { respondToStatus = handler; },
     signIn(value) { identity = value; },
   };
 }
@@ -82,7 +104,7 @@ test('each thread is sent in queue order as one batch, with a stable idempotency
   assert.ok(q.requests.every(request => /^mh-capture-[a-f\d]{64}$/.test(request.idempotencyKey) && request.binding === account));
   assert.notEqual(q.requests[0].idempotencyKey, q.requests[1].idempotencyKey);
   assert.deepEqual(await q.files(), []);
-  assert.deepEqual(await q.flush(), { sent: 0, dropped: 0, error: null, busy: false, generation });
+  assert.deepEqual(await q.flush(), { sent: 0, dropped: 0, closed: 0, error: null, busy: false, generation });
 });
 
 test('a failed send keeps the thread blocked in order and later resends the same batch first', async t => {
@@ -263,7 +285,7 @@ test('linked queue entries and directories are never followed', { skip: process.
 
 test('a sender with nothing queued creates no state', async t => {
   const q = await setup(t);
-  assert.deepEqual(await q.flush(), { sent: 0, dropped: 0, error: null, busy: false, generation: null });
+  assert.deepEqual(await q.flush(), { sent: 0, dropped: 0, closed: 0, error: null, busy: false, generation: null });
   await assert.rejects(lstat(q.stateDir), { code: 'ENOENT' });
 });
 
@@ -875,4 +897,558 @@ test('a request to retry every conversation that cannot be removed neither stops
   assert.equal(relaunched, 0);
   assert.equal(q.requests.length, 1);
   assert.deepEqual(await q.files(), []);
+});
+
+const marksOf = async q => (await readdir(queueDirectory(q.stateDir))).filter(name => /^skip-reply-[a-f\d]{64}\.json$/.test(name)).sort();
+
+test('a reply mark is content-free, is used up when asked about, and is bound to its conversation', async t => {
+  const q = await setup(t);
+  const conversation = { stateDir: q.stateDir, gatewayBase, threadId: 'mh:claude:SECRET_SESSION_ID' };
+  let now = 1_700_000_000_000;
+  const clock = () => now;
+  assert.equal(await takeSkippedReply({ ...conversation, clock }), false);
+  await assert.rejects(readdir(queueDirectory(q.stateDir)), { code: 'ENOENT' });
+
+  await markSkippedReply({ ...conversation, clock });
+  const [name] = await marksOf(q);
+  assert.equal(name, `skip-reply-${conversationKey(gatewayBase, conversation.threadId)}.json`);
+  const raw = await readFile(join(queueDirectory(q.stateDir), name), 'utf8');
+  assert.deepEqual(JSON.parse(raw), { version: 1, at: now });
+  assert.ok(!raw.includes('SECRET_SESSION_ID'));
+  assert.equal(await takeSkippedReply({ ...conversation, threadId: 'another', clock }), false);
+  assert.equal(await takeSkippedReply({ ...conversation, gatewayBase: 'https://other.example.test', clock }), false);
+  assert.equal(await takeSkippedReply({ ...conversation, clock }), true);
+  assert.equal(await takeSkippedReply({ ...conversation, clock }), false);
+  assert.deepEqual(await marksOf(q), []);
+
+  // The next prompt ends a mark whose reply never came; an expired or damaged one is ignored and removed.
+  await markSkippedReply({ ...conversation, clock });
+  await clearSkippedReply(conversation);
+  assert.deepEqual(await marksOf(q), []);
+  await markSkippedReply({ ...conversation, clock });
+  now += QUEUE_LIMITS.replyMarkMs + 1;
+  assert.equal(await takeSkippedReply({ ...conversation, clock }), false);
+  assert.deepEqual(await marksOf(q), []);
+  await writeFile(join(queueDirectory(q.stateDir), name), '{"version":');
+  assert.equal(await takeSkippedReply({ ...conversation, clock }), false);
+  assert.deepEqual(await marksOf(q), []);
+
+  await markSkippedReply({ ...conversation, clock });
+  await clearCaptureQueue(q.stateDir);
+  assert.deepEqual(await marksOf(q), []);
+  await assert.rejects(markSkippedReply({ stateDir: q.stateDir, gatewayBase, threadId: '' }), /invalid-conversation/);
+});
+
+test('reply marks stay bounded: expired ones are pruned and the oldest give way', async t => {
+  const q = await setup(t);
+  let now = 1_700_000_000_000;
+  const clock = () => now;
+  const mark = threadId => markSkippedReply({ stateDir: q.stateDir, gatewayBase, threadId, clock });
+  await mark('old');
+  now += QUEUE_LIMITS.replyMarkMs + 1;
+  for (let index = 0; index < QUEUE_LIMITS.replyMarks + 10; index++) {
+    now += 1;
+    await mark(`thread-${index}`);
+  }
+  const names = await marksOf(q);
+  assert.equal(names.length, QUEUE_LIMITS.replyMarks);
+  assert.ok(!names.includes(`skip-reply-${conversationKey(gatewayBase, 'old')}.json`));
+  assert.ok(names.includes(`skip-reply-${conversationKey(gatewayBase, `thread-${QUEUE_LIMITS.replyMarks + 9}`)}.json`));
+  assert.ok(!names.includes(`skip-reply-${conversationKey(gatewayBase, 'thread-0')}.json`));
+});
+
+const problemOf = (status, extra = {}) => Object.assign(new Error('request failed'), { code: 'HTTP_ERROR', status, ...extra });
+
+test('a conversation is closed once, after all of its turns were delivered, and others are not', async t => {
+  const q = await setup(t);
+  await q.add('thread-a', 'user', 'A1');
+  await q.add('thread-b', 'user', 'B1');
+  await q.add('thread-a', 'agent', 'A2');
+  await q.close('thread-a');
+  const summary = await q.flush();
+  assert.equal(summary.sent, 3);
+  assert.equal(summary.closed, 1);
+  assert.deepEqual(q.events, ['capture:thread-a', 'close:thread-a', 'capture:thread-b']);
+  assert.deepEqual(q.requests.map(request => request.items), [['user:A1', 'agent:A2'], ['user:B1']]);
+  assert.equal(q.closes.length, 1);
+  assert.match(q.closes[0].idempotencyKey, /^mh-close-[a-f\d]{64}$/);
+  assert.equal(q.closes[0].binding, account);
+  // The gateway accepted the close, and its job is still to finish: the entry stays until a later run reads the result.
+  assert.equal((await q.files()).length, 1);
+  assert.deepEqual(q.statuses, []);
+  assert.equal((await q.flush({ force: true })).closed, 0);
+  assert.deepEqual(q.statuses.map(read => [read.thread, read.requestId, read.binding]), [['thread-a', 'fixture-close', account]]);
+  assert.deepEqual(await q.files(), []);
+  assert.equal((await q.flush({ force: true })).closed, 0);
+  assert.equal(q.closes.length, 1);
+  assert.equal(q.statuses.length, 1);
+});
+
+test('a close alone starts a sender, is sealed with the conversation hidden, and is sent without any turn left', async t => {
+  const q = await setup(t);
+  await q.close('mh:claude:SECRET_SESSION_ID');
+  const [name] = await q.files();
+  const raw = await readFile(join(queueDirectory(q.stateDir), name), 'utf8');
+  assert.ok(!raw.includes('SECRET_SESSION_ID'));
+  const header = JSON.parse(raw);
+  assert.equal(header.kind, 'close');
+  assert.deepEqual(Object.keys(header).sort(), ['account', 'gateway', 'kind', 'sealed', 'thread', 'version']);
+  const launches = [];
+  assert.equal(await startCaptureFlush({ stateDir: q.stateDir, generation, force: true, launch: async options => launches.push(options) }), true);
+  assert.equal(launches.length, 1);
+  await q.flush();
+  assert.deepEqual(q.closes.map(close => close.thread), ['mh:claude:SECRET_SESSION_ID']);
+  assert.deepEqual(q.requests, []);
+});
+
+test('a close waits for turns that could not be delivered, and goes out with them under unchanged keys', async t => {
+  const q = await setup(t);
+  await q.add('thread-a', 'user', 'A1');
+  await q.close('thread-a');
+  q.respondWith(async () => { throw problemOf(503); });
+  const failed = await q.flush();
+  assert.equal(failed.error, 'server');
+  assert.equal(failed.closed, 0);
+  assert.deepEqual(q.events, ['capture:thread-a']);
+  assert.equal((await q.files()).length, 2);
+
+  q.respondWith(async () => ({}));
+  const retried = await q.flush({ force: true });
+  assert.equal(retried.sent, 1);
+  assert.equal(retried.closed, 1);
+  assert.deepEqual(q.events, ['capture:thread-a', 'capture:thread-a', 'close:thread-a']);
+  assert.equal((await q.files()).length, 1);
+  await q.flush({ force: true });
+  assert.deepEqual(q.events.slice(3), ['status:thread-a']);
+  assert.deepEqual(await q.files(), []);
+
+  // A close that fails is kept and repeated with its key; the gateway replays it.
+  await q.close('thread-b');
+  q.respondToClose(async () => { throw problemOf(503); });
+  const first = await q.flush({ force: true });
+  assert.equal(first.error, 'server');
+  assert.equal((await q.files()).length, 1);
+  q.respondToClose(async () => ({ request_id: 'fixture-close-b', kind: 'close_thread', status: 'queued' }));
+  assert.equal((await q.flush({ force: true })).closed, 1);
+  assert.equal(q.closes.at(-1).idempotencyKey, q.closes.at(-2).idempotencyKey);
+  await q.flush({ force: true });
+  assert.deepEqual(await q.files(), []);
+});
+
+test('no close is sent for a conversation after one of its turns was dropped, and later ones are unaffected', async t => {
+  const q = await setup(t);
+  await q.add('thread-a', 'user', 'BAD');
+  await q.close('thread-a');
+  await q.add('thread-b', 'user', 'B1');
+  await q.close('thread-b');
+  q.respondWith(async turn => {
+    if (turn.items.some(item => item.content === 'BAD')) throw problemOf(422);
+    return {};
+  });
+  const logs = [];
+  const summary = await q.flush({ log: message => logs.push(message) });
+  assert.equal(summary.dropped, 1);
+  assert.equal(summary.closed, 1);
+  assert.deepEqual(q.closes.map(close => close.thread), ['thread-b']);
+  // Only the close that was sent is left, until its result is read.
+  assert.equal((await q.files()).length, 1);
+  await q.flush({ force: true });
+  assert.deepEqual(await q.files(), []);
+  assert.ok(logs.includes('capture:queue:close-dropped:dropped-turns'));
+});
+
+test('a gateway without the close route is asked once per close and never retried', async t => {
+  const q = await setup(t);
+  await q.close('thread-a');
+  q.respondToClose(async () => { throw problemOf(404); });
+  const summary = await q.flush();
+  assert.equal(summary.closed, 0);
+  assert.equal(summary.error, null);
+  assert.deepEqual(await q.files(), []);
+  assert.equal((await q.flush()).closed, 0);
+  assert.equal(q.closes.length, 1);
+
+  // A close the gateway refuses outright is dropped too; every other failure waits like a turn's.
+  for (const [status, kept] of [[422, false], [400, false], [409, true], [429, true], [503, true]]) {
+    const other = await setup(t);
+    await other.close('thread-a');
+    other.respondToClose(async () => { throw problemOf(status, status === 409 ? { problem: 'reset_in_progress' } : {}); });
+    await other.flush();
+    assert.equal((await other.files()).length, kept ? 1 : 0, `status ${status}`);
+  }
+  // The gateway already holding a close under this key counts as delivered.
+  const replayed = await setup(t);
+  await replayed.close('thread-a');
+  replayed.respondToClose(async () => { throw problemOf(409, { problem: 'idempotency_conflict' }); });
+  assert.equal((await replayed.flush()).closed, 1);
+  assert.deepEqual(await replayed.files(), []);
+});
+
+test('closes keep their place among turns: turns after one go out after it', async t => {
+  const q = await setup(t);
+  await q.add('thread-a', 'user', 'A1');
+  await q.close('thread-a');
+  await q.add('thread-a', 'user', 'A2 after a resume');
+  await q.flush();
+  assert.deepEqual(q.events, ['capture:thread-a', 'close:thread-a', 'capture:thread-a']);
+  assert.deepEqual(q.requests.map(request => request.items), [['user:A1'], ['user:A2 after a resume']]);
+});
+
+test('a close is sent only for the account that queued it and goes with the queue at sign-out', async t => {
+  const q = await setup(t);
+  await q.close('thread-a');
+  q.signIn({ binding: otherAccount, generation, tenantId: 'fixture-tenant', accountBound: true });
+  const summary = await q.flush();
+  assert.equal(summary.dropped, 1);
+  assert.equal(q.closes.length, 0);
+  assert.deepEqual(await q.files(), []);
+
+  q.signIn({ binding: account, generation, tenantId: 'fixture-tenant', accountBound: true });
+  await q.close('thread-a');
+  await clearCaptureQueue(q.stateDir);
+  assert.deepEqual(await q.files(), []);
+  await assert.rejects(enqueueClose({ stateDir: q.stateDir, gatewayBase, protection: sealing, account: 'x', threadId: 'thread-a' }), /invalid-close/);
+  await assert.rejects(enqueueClose({ stateDir: q.stateDir, gatewayBase, protection: sealing, account, threadId: '' }), /invalid-close/);
+});
+
+// The records the gateway gives for a close's request, as a status read returns them.
+const closeRecord = (status, extra = {}) => async (_thread, requestId) => ({ request_id: requestId, kind: 'close_thread', status, ...extra });
+const running = closeRecord('running');
+const succeeded = closeRecord('succeeded');
+const failedClose = code => closeRecord('failed', { error: { ...(code ? { code } : {}), message: 'fixture-provider-secret' } });
+// Each close is accepted under a request ID of its own: close-1, close-2, and so on.
+const acceptCloses = q => q.respondToClose(async () => ({ request_id: `close-${q.closes.length}`, kind: 'close_thread', status: 'queued' }));
+const headersOf = async q => Promise.all((await q.files()).map(name => turnHeader(q, name)));
+
+test('an accepted close stays queued, naming only its request, until a later run reads its job and finds it done', async t => {
+  const q = await setup(t);
+  await q.close('mh:claude:SECRET_SESSION_ID');
+  acceptCloses(q);
+  const logs = [];
+  const first = await q.flush({ log: message => logs.push(message) });
+  assert.deepEqual([first.closed, first.error, first.dropped], [1, null, 0]);
+  const [header] = await headersOf(q);
+  assert.deepEqual([header.kind, header.closeId, header.closeCount], ['close', 'close-1', 1]);
+  assert.ok(!JSON.stringify(header).includes('SECRET_SESSION_ID'));
+  assert.deepEqual(q.statuses, []);
+  // The job finished: succeeded, or partial (the close's steps that could run did).
+  for (const reply of [succeeded, closeRecord('partial')]) {
+    q.respondToStatus(reply);
+    const other = await setup(t);
+    await other.close('thread-a');
+    acceptCloses(other);
+    other.respondToStatus(reply);
+    await other.flush();
+    assert.equal((await other.flush({ force: true })).closed, 0);
+    assert.deepEqual(await other.files(), []);
+    assert.deepEqual(other.statuses.map(read => read.requestId), ['close-1']);
+  }
+  q.respondToStatus(succeeded);
+  await q.flush({ force: true });
+  assert.deepEqual(await q.files(), []);
+  assert.deepEqual(q.statuses.map(read => [read.thread, read.requestId, read.binding]), [['mh:claude:SECRET_SESSION_ID', 'close-1', account]]);
+  assert.equal(q.closes.length, 1);
+  assert.ok(logs.includes('capture:queue:close-requested'));
+});
+
+test('a close that is still running is read again after the usual wait, while the conversation\'s later turns go on', async t => {
+  const q = await setup(t);
+  let now = Date.now();
+  const clock = () => now;
+  const a = conversationKey(gatewayBase, 'thread-a');
+  const status = async () => JSON.parse(await readFile(join(queueDirectory(q.stateDir), 'status.json'), 'utf8'));
+  const hook = () => startCaptureFlush({ stateDir: q.stateDir, generation, clock, launch: async () => {} });
+  acceptCloses(q);
+  q.respondToStatus(running);
+  await q.add('thread-a', 'user', 'A1');
+  await q.close('thread-a');
+  const first = await q.flush({ clock });
+  assert.deepEqual([first.sent, first.closed, first.error], [1, 1, null]);
+  assert.deepEqual([(await status()).conversations[a].failures, (await status()).conversations[a].error], [1, 'closing']);
+  // Hooks start no sender while that wait lasts, and one started anyway leaves the conversation alone.
+  assert.equal(await hook(), false);
+  assert.equal((await q.flush({ clock })).sent, 0);
+  assert.equal(q.statuses.length, 0);
+  now += QUEUE_LIMITS.retryBaseMs + 1;
+  assert.equal(await hook(), true);
+  // The conversation resumed: its new turn goes out in the run that reads the close again, which is still running.
+  await q.add('thread-a', 'user', 'A2 after a resume');
+  const again = await q.flush({ clock });
+  assert.deepEqual([again.sent, again.error], [1, null]);
+  assert.equal(q.statuses.length, 1);
+  assert.deepEqual(q.requests.map(request => request.items), [['user:A1'], ['user:A2 after a resume']]);
+  assert.deepEqual([(await status()).conversations[a].failures, (await status()).conversations[a].retryAt], [2, now + QUEUE_LIMITS.retryBaseMs * 2]);
+  assert.equal(q.closes.length, 1);
+  // It finishes: the next read removes it, and nothing waits any more.
+  q.respondToStatus(succeeded);
+  now += QUEUE_LIMITS.retryBaseMs * 2 + 1;
+  await q.flush({ clock });
+  assert.deepEqual(await q.files(), []);
+  assert.equal(q.statuses.length, 2);
+  await assert.rejects(readFile(join(queueDirectory(q.stateDir), 'status.json')), { code: 'ENOENT' });
+  assert.equal(await hook(), false);
+});
+
+test('a close whose job failed is asked for again under a new key, three closes in all, and then left to the idle gap', async t => {
+  const q = await setup(t);
+  acceptCloses(q);
+  q.respondToStatus(failedClose('episodes_pending'));
+  await q.close('thread-a');
+  const logs = [];
+  const run = () => q.flush({ force: true, log: message => logs.push(message) });
+  await run();
+  assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [['close-1', 1]]);
+  await run();
+  assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [['close-2', 2]]);
+  await run();
+  assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [['close-3', 3]]);
+  // The third failed too. No more closes are asked for, and no more reads are made.
+  await run();
+  assert.deepEqual(await q.files(), []);
+  const [first] = q.closes.map(close => close.idempotencyKey);
+  assert.match(first, /^mh-close-[a-f\d]{64}$/);
+  assert.deepEqual(q.closes.map(close => close.idempotencyKey), [first, `${first}-1`, `${first}-2`]);
+  assert.deepEqual(q.statuses.map(read => read.requestId), ['close-1', 'close-2', 'close-3']);
+  assert.ok(q.closes.every(close => close.binding === account));
+  assert.equal(logs.filter(message => message === 'capture:queue:close-failed:episodes_pending').length, 3);
+  assert.ok(logs.includes('capture:queue:close-dropped:gave-up'));
+  assert.doesNotMatch(logs.join('\n'), /fixture-provider-secret/);
+  await run();
+  assert.deepEqual([q.closes.length, q.statuses.length], [3, 3]);
+});
+
+test('a failed close needs no new one when the gateway finishes the extraction or a reset made it moot, and any other failure gets one', async t => {
+  for (const [reply, closed, dropped] of [
+    [failedClose('extraction_deferred'), false, null],
+    [failedClose('reset_superseded'), false, 'superseded'],
+    [failedClose('episodes_pending'), true],
+    [failedClose('job_failed'), true],
+    [failedClose('deadline_exceeded'), true],
+    [failedClose(), true],
+    [closeRecord('cancelled'), false, 'unverifiable'],
+  ]) {
+    const q = await setup(t);
+    acceptCloses(q);
+    q.respondToStatus(reply);
+    await q.close('thread-a');
+    const logs = [];
+    await q.flush();
+    await q.flush({ force: true, log: message => logs.push(message) });
+    // A new close leaves its entry queued for its own job; otherwise the entry is gone.
+    assert.deepEqual([q.closes.length, (await q.files()).length], closed ? [2, 1] : [1, 0], `${reply}`);
+    assert.equal(logs.includes(`capture:queue:close-dropped:${dropped}`), Boolean(dropped));
+  }
+});
+
+test('a close whose key the gateway replays as failed moves on to the next key, and gives up after the third', async t => {
+  const q = await setup(t);
+  await q.close('thread-a');
+  let calls = 0;
+  q.respondToClose(async () => {
+    if (++calls === 1) throw finished(503, 'episodes_pending');
+    return { request_id: 'close-2', kind: 'close_thread', status: 'queued' };
+  });
+  const run = await q.flush();
+  assert.deepEqual([run.closed, run.error], [1, null]);
+  const [first, second] = q.closes.map(close => close.idempotencyKey);
+  assert.equal(second, `${first}-1`);
+  assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [['close-2', 2]]);
+  // Even a failed request that is a 404 or 504 is a replay, not a gateway without the route.
+  for (const status of [404, 504]) {
+    const other = await setup(t);
+    await other.close('thread-a');
+    let again = 0;
+    other.respondToClose(async () => {
+      if (++again === 1) throw finished(status, 'job_failed');
+      return { request_id: 'close-2', kind: 'close_thread', status: 'queued' };
+    });
+    await other.flush();
+    assert.equal(other.closes.length, 2, `status ${status}`);
+    assert.equal((await other.files()).length, 1);
+  }
+  // A replay that says the extraction is the gateway's to finish is done, and one a reset superseded is dropped.
+  for (const [code, dropped] of [['extraction_deferred', null], ['reset_superseded', 'superseded']]) {
+    const other = await setup(t);
+    await other.close('thread-a');
+    other.respondToClose(async () => { throw finished(503, code); });
+    const logs = [];
+    await other.flush({ log: message => logs.push(message) });
+    assert.equal(other.closes.length, 1);
+    assert.deepEqual(await other.files(), []);
+    assert.equal(logs.includes(`capture:queue:close-dropped:${dropped}`), Boolean(dropped));
+  }
+  // Closes that all replay as failed use up the three keys in one run.
+  const spent = await setup(t);
+  await spent.close('thread-a');
+  spent.respondToClose(async () => { throw finished(503, 'episodes_pending'); });
+  const logs = [];
+  const summary = await spent.flush({ log: message => logs.push(message) });
+  assert.deepEqual([summary.closed, summary.error, spent.closes.length], [0, null, 3]);
+  assert.deepEqual(await spent.files(), []);
+  assert.ok(logs.includes('capture:queue:close-dropped:gave-up'));
+});
+
+test('a close whose status cannot be read is read again later, and never holds up the conversation\'s later turns', async t => {
+  const resumed = async (reply, extra = {}) => {
+    const q = await setup(t);
+    acceptCloses(q);
+    await q.close('thread-a');
+    await q.flush();
+    q.respondToStatus(reply);
+    await q.add('thread-a', 'user', 'A2 after a resume');
+    const logs = [];
+    const summary = await q.flush({ force: true, log: message => logs.push(message), ...extra });
+    return { q, summary, logs };
+  };
+  // A server error, a timeout or a lost connection: read again later, and the new turn is sent meanwhile.
+  for (const failure of [problem(503), problem(429, undefined, { retryAfterSeconds: 90 }), Object.assign(new Error('timed out'), { code: 'REQUEST_TIMEOUT' }),
+    Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' })]) {
+    const { q, summary } = await resumed(async () => { throw failure; });
+    assert.deepEqual([summary.sent, summary.error, q.closes.length], [1, null, 1], failure.message);
+    assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [['close-1', 1]]);
+  }
+  // A request the gateway no longer knows may have finished or not: it is closed again, under the next key.
+  const forgotten = await resumed(async () => { throw problem(404, 'request_not_found'); });
+  assert.deepEqual([forgotten.summary.sent, forgotten.q.closes.length], [1, 2]);
+  assert.equal(forgotten.q.closes[1].idempotencyKey, `${forgotten.q.closes[0].idempotencyKey}-1`);
+  assert.deepEqual((await headersOf(forgotten.q)).map(header => [header.closeId, header.closeCount]), [['close-2', 2]]);
+  // A gateway with no status route, or one that refuses the read, cannot tell: the entry is dropped, with no new close.
+  for (const failure of [problem(404), problem(422), problem(400)]) {
+    const { q, summary, logs } = await resumed(async () => { throw failure; });
+    assert.deepEqual([summary.sent, q.closes.length], [1, 1], `${failure.status}`);
+    assert.deepEqual(await headersOf(q), []);
+    assert.ok(logs.includes('capture:queue:close-dropped:unverifiable'));
+  }
+  // A refused status read (a 401 or 403 on this route alone) or a missing sign-in is read again later. It never stops the run:
+  // the conversation's own turns meet a real sign-in problem themselves, and a close that cannot be read pins nothing.
+  for (const failure of [problem(401), problem(403), Object.assign(new Error('signed out'), { code: 'NOT_SIGNED_IN' })]) {
+    const { q, summary, logs } = await resumed(async () => { throw failure; });
+    assert.deepEqual([summary.sent, summary.error, q.closes.length], [1, null, 1], `${failure.status ?? failure.code}`);
+    assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [['close-1', 1]]);
+    assert.ok(logs.includes('capture:queue:close-status-failed:auth'));
+  }
+  const stuck = await setup(t);
+  acceptCloses(stuck);
+  await stuck.close('thread-a');
+  await stuck.flush();
+  stuck.respondToStatus(async () => { throw problem(403); });
+  await stuck.add('thread-b', 'user', 'B1');
+  assert.deepEqual([(await stuck.flush({ force: true })).error, (await stuck.flush({ force: true })).error], [null, null]);
+  assert.deepEqual(stuck.requests.map(request => request.thread), ['thread-b']);
+  assert.equal((await stuck.files()).length, 1);
+});
+
+test('a close that names no request to follow is done at once, and an accepted one cannot be followed by a client without status reads', async t => {
+  for (const reply of [{ kind: 'close_thread' }, {}, null, undefined, { request_id: 'not a request id' }, { request_id: '..' }, { request_id: '.' },
+    { request_id: 'close-1', status: 'succeeded' }, { request_id: 'close-1', status: 'partial' }]) {
+    const q = await setup(t);
+    q.respondToClose(async () => reply);
+    await q.close('thread-a');
+    assert.equal((await q.flush()).closed, 1);
+    assert.deepEqual(await q.files(), [], JSON.stringify(reply));
+    assert.deepEqual(q.statuses, []);
+  }
+  const bare = await setup(t);
+  await bare.close('thread-a');
+  await bare.flush();
+  assert.equal((await bare.files()).length, 1);
+  delete bare.client.closeThreadStatus;
+  const logs = [];
+  await bare.flush({ force: true, log: message => logs.push(message) });
+  assert.deepEqual(await bare.files(), []);
+  assert.ok(logs.includes('capture:queue:close-dropped:unverifiable'));
+  assert.equal(bare.closes.length, 1);
+});
+
+test('a close whose answer was lost is asked for again under the same key, which the gateway replays', async t => {
+  const q = await setup(t);
+  await q.close('thread-a');
+  // The gateway accepts the first request, but its answer never reaches the sender, as when the sender stops first.
+  q.respondToClose(async (_thread, options) => {
+    if (q.closes.length === 1) throw Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' });
+    assert.equal(options.idempotencyKey, q.closes[0].idempotencyKey);
+    return { request_id: 'close-1', kind: 'close_thread', status: 'queued', replayed: true };
+  });
+  const lost = await q.flush();
+  assert.deepEqual([lost.closed, lost.error], [0, 'transport']);
+  assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [[undefined, undefined]]);
+  const again = await q.flush({ force: true });
+  assert.deepEqual([again.closed, again.error], [1, null]);
+  assert.equal(q.closes.length, 2);
+  assert.equal(q.closes[1].idempotencyKey, q.closes[0].idempotencyKey);
+  assert.deepEqual((await headersOf(q)).map(header => [header.closeId, header.closeCount]), [['close-1', 1]]);
+  await q.flush({ force: true });
+  assert.deepEqual(await q.files(), []);
+  assert.equal(q.closes.length, 2);
+});
+
+test('progress a close entry records that is not valid makes it unusable, and a turn cannot carry it', async t => {
+  const rewrite = async (q, fields) => {
+    const [name] = await q.files();
+    await writeFile(join(queueDirectory(q.stateDir), name), JSON.stringify({ ...(await turnHeader(q, name)), ...fields }));
+  };
+  for (const fields of [{ closeCount: 4, closeId: 'close-1' }, { closeCount: 0 }, { closeCount: 1.5 }, { closeCount: '1' },
+    { closeCount: 1, closeId: '../close' }, { closeCount: 1, closeId: '..' }, { closeCount: 1, closeId: '.' }, { closeCount: 1, closeId: 'x'.repeat(129) },
+    { closeCount: 1, closeId: 7 }, { closeId: 'close-1' }]) {
+    const q = await setup(t);
+    await q.close('thread-a');
+    await rewrite(q, fields);
+    const summary = await q.flush({ force: true });
+    assert.deepEqual([summary.dropped, q.closes.length, q.statuses.length], [1, 0, 0], JSON.stringify(fields));
+    assert.deepEqual(await q.files(), []);
+  }
+  const turn = await setup(t);
+  await turn.add('thread-a', 'user', 'A1');
+  await rewrite(turn, { closeCount: 1 });
+  assert.deepEqual([(await turn.flush({ force: true })).dropped, turn.requests.length], [1, 0]);
+  // Valid progress is taken as it is: the third close's request is read, and no fourth is asked for.
+  const used = await setup(t);
+  await used.close('thread-a');
+  await rewrite(used, { closeCount: 3, closeId: 'close-3' });
+  used.respondToStatus(failedClose('episodes_pending'));
+  await used.flush({ force: true });
+  assert.deepEqual([used.statuses.map(read => read.requestId), used.closes.length, (await used.files()).length], [['close-3'], 0, 0]);
+});
+
+test('a close waiting for its job does not disturb the batch recorded for the conversation\'s later turns', async t => {
+  const q = await setup(t);
+  acceptCloses(q);
+  q.respondToStatus(running);
+  await q.close('thread-a');
+  await q.flush();
+  await q.add('thread-a', 'user', 'A2 after a resume');
+  q.respondWith(async () => { throw problemOf(503); });
+  assert.equal((await q.flush({ force: true })).error, 'server');
+  assert.equal((await records(q)).length, 1);
+  // A turn queued since is not added to the recorded batch, which is resent exactly, with its key.
+  await q.add('thread-a', 'user', 'A3');
+  q.respondWith(async () => ({}));
+  const retried = await q.flush({ force: true });
+  assert.equal(retried.sent, 2);
+  assert.deepEqual(q.requests.map(request => request.items), [['user:A2 after a resume'], ['user:A2 after a resume'], ['user:A3']]);
+  assert.equal(q.requests[1].idempotencyKey, q.requests[0].idempotencyKey);
+  assert.notEqual(q.requests[2].idempotencyKey, q.requests[0].idempotencyKey);
+  assert.deepEqual(await records(q), []);
+  assert.equal(q.closes.length, 1);
+});
+
+test('a close waiting for its job goes with a sign-out, and is not read for another account', async t => {
+  const q = await setup(t);
+  acceptCloses(q);
+  q.respondToStatus(running);
+  await q.close('thread-a');
+  await q.flush();
+  assert.equal((await q.files()).length, 1);
+  q.signIn({ binding: otherAccount, generation, tenantId: 'fixture-tenant', accountBound: true });
+  assert.equal((await q.flush({ force: true })).dropped, 1);
+  assert.deepEqual([q.statuses.length, (await q.files()).length], [0, 0]);
+
+  q.signIn({ binding: account, generation, tenantId: 'fixture-tenant', accountBound: true });
+  await q.close('thread-b');
+  await q.flush();
+  assert.equal((await q.files()).length, 1);
+  await clearCaptureQueue(q.stateDir);
+  assert.deepEqual(await q.files(), []);
+  assert.equal((await q.flush({ force: true })).closed, 0);
+  assert.equal(q.statuses.length, 0);
 });

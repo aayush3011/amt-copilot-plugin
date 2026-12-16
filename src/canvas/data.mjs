@@ -1,7 +1,7 @@
 // Memory House canvas data: the caller's memories from GET /memories, labelled and grouped by the
 // Learning Spaces they can read. GET /whoami lists those Spaces (read_spaces) and GET /v1/spaces/{id}
 // names each one. All calls use the plugin's cached Entra authentication; nothing here stores credentials.
-import { createClient, MEMORY_LIST_LIMITS, MEMORY_TYPES, sendRequest } from '../client.mjs';
+import { createClient, LISTING_MEMORY_TYPES, sendRequest } from '../client.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value, max = 4096) => (typeof value === 'string' && value.length <= max ? value : null);
@@ -10,9 +10,11 @@ const NODE_PREFIX = 'node:';
 // whoami lists at most 20 readable Spaces; this bounds the lookups if a gateway lists more.
 const MAX_SPACES = 50;
 const MAX_TIMEOUT_MS = 300_000;
-
-export const CANVAS_DEFAULTS = Object.freeze({ limit: MEMORY_LIST_LIMITS.maxCount });
-
+// Scopes the panel already shows, sent back with each further page so the tree keeps their rows.
+const MAX_KNOWN_SCOPES = 200;
+// Gateways (by client) that refused `content_contains` as unknown, and when. They are asked again after this long.
+const contentSearchRefused = new WeakMap();
+const CONTENT_SEARCH_RETRY_MS = 10 * 60 * 1000;
 /** A signed-in gateway client plus an authenticated JSON request helper for canvas-only routes. */
 export function createGateway(options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -30,15 +32,16 @@ export function createGateway(options = {}) {
 }
 
 export function normalizeFilters(filters = {}) {
-  const limit = Number(filters.limit);
   return {
     search: typeof filters.search === 'string' ? filters.search.trim().slice(0, 256) : '',
     memoryTypes: [...new Set((Array.isArray(filters.memoryTypes) ? filters.memoryTypes : [])
-      .filter(type => MEMORY_TYPES.includes(type)))],
+      .filter(type => LISTING_MEMORY_TYPES.includes(type)))],
     includeSuperseded: filters.includeSuperseded === true,
-    limit: Number.isInteger(limit) && limit >= 1 && limit <= MEMORY_LIST_LIMITS.maxCount ? limit : CANVAS_DEFAULTS.limit,
   };
 }
+
+const scopeList = value => [...new Set((Array.isArray(value) ? value : [])
+  .filter(scope => typeof scope === 'string' && scope.length > 0 && scope.length <= 256))].slice(0, MAX_KNOWN_SCOPES);
 
 function validWho(data) {
   if (!isObject(data) || !text(data.principal, 512)) return null;
@@ -71,18 +74,37 @@ async function loadSpaces(gateway, who) {
 }
 
 /**
- * Load one canvas snapshot. A listing failure (including "not signed in") rejects; a failed
- * identity or Space read only adds a warning so memories still render.
+ * One page of the listing. The search text goes to the gateway as `content_contains`, so it covers every
+ * memory and pages like the rest. A gateway that predates that filter refuses it by name: the page is listed
+ * without it, the canvas searches the memories it has loaded, as it did, and the gateway is asked again after
+ * a while, in case it was updated.
  */
-export async function loadCanvasData(gateway, filters = {}) {
+async function listPage(gateway, filters, cursor, now) {
+  const { client } = gateway;
+  const base = { memory_types: filters.memoryTypes, include_superseded: filters.includeSuperseded, ...(cursor ? { cursor } : {}) };
+  const refused = contentSearchRefused.get(client);
+  if (filters.search && (refused === undefined || now() - refused >= CONTENT_SEARCH_RETRY_MS)) {
+    try {
+      return { page: await client.getMemories({ ...base, content_contains: filters.search }), searched: true };
+    } catch (error) {
+      if (error?.status !== 422 || !error.extraForbidden?.includes('content_contains')) throw error;
+      contentSearchRefused.set(client, now());
+    }
+  }
+  return { page: await client.getMemories(base), searched: false };
+}
+
+/**
+ * Load one page of the canvas: the newest memories (or, with `cursor`, the page after an earlier one), shaped
+ * for display. A listing failure (including "not signed in") rejects; a failed identity or Space read only
+ * adds a warning so memories still render. `knownScopes` are the scopes the panel already shows, which keep
+ * their rows in the tree when the new page holds none of their memories.
+ */
+export async function loadCanvasData(gateway, filters = {}, { cursor, knownScopes = [], now = Date.now } = {}) {
   const selected = normalizeFilters(filters);
   const identity = gateway.json('/whoami', { operation: 'identity' }).then(response => validWho(response.data));
   const [listing, who, named] = await Promise.allSettled([
-    gateway.client.getMemories({
-      recent_k: selected.limit,
-      memory_types: selected.memoryTypes,
-      include_superseded: selected.includeSuperseded,
-    }),
+    listPage(gateway, selected, cursor, now),
     identity,
     identity.then(caller => (caller ? loadSpaces(gateway, caller) : null)),
   ]);
@@ -92,7 +114,10 @@ export async function loadCanvasData(gateway, filters = {}) {
   if (!caller) warnings.push('Your signed-in identity could not be loaded, so shared memories are shown by Space ID.');
   const spaces = named.status === 'fulfilled' && named.value ? named.value : { spaces: [], missing: 0 };
   if (spaces.missing) warnings.push('Some Learning Spaces could not be loaded, so their memories are shown by Space ID.');
-  return shapeCanvasData({ who: caller, nodes: spaces.spaces, listing: listing.value, filters: selected, warnings });
+  return shapeCanvasData({
+    who: caller, nodes: spaces.spaces, listing: listing.value.page, filters: selected, warnings, knownScopes,
+    searched: listing.value.searched,
+  });
 }
 
 function displayPath(path) {
@@ -171,9 +196,15 @@ function matchesSearch(record, needle) {
 const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id);
 const newestFirst = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''));
 
-/** Pure shaping step: groups memories by scope and lays out Personal, then the hierarchy tree. */
-export function shapeCanvasData({ who = null, nodes = [], listing, filters = {}, warnings = [] }) {
+/**
+ * Pure shaping step: groups one page of memories by scope and lays out Personal, then the hierarchy tree.
+ * `knownScopes` (scopes shown from earlier pages) get rows even when this page has none of their memories.
+ * `searched` says the gateway already applied the search text to this page; otherwise the page's memories
+ * are searched here, on their content, id, node and tags.
+ */
+export function shapeCanvasData({ who = null, nodes = [], listing, filters = {}, warnings = [], knownScopes = [], searched = false }) {
   const selected = normalizeFilters(filters);
+  const known = scopeList(knownScopes);
   const byId = new Map(nodes.map(node => [node.id, node]));
   const principal = who?.principal ?? null;
   const needle = selected.search.toLowerCase();
@@ -184,7 +215,7 @@ export function shapeCanvasData({ who = null, nodes = [], listing, filters = {},
     if (!isObject(item) || typeof item.id !== 'string' || seen.has(item.id)) continue;
     seen.add(item.id);
     const record = shapeRecord(item, byId, principal);
-    if (needle && !matchesSearch(record, needle)) continue;
+    if (needle && !searched && !matchesSearch(record, needle)) continue;
     (groups[record.scope_key] ||= []).push(record);
     total += 1;
   }
@@ -193,7 +224,7 @@ export function shapeCanvasData({ who = null, nodes = [], listing, filters = {},
 
   const rows = [];
   const personalScopes = new Set(principal ? [principal] : []);
-  for (const scope of Object.keys(groups)) if (scope.startsWith('user:')) personalScopes.add(scope);
+  for (const scope of [...Object.keys(groups), ...known]) if (scope.startsWith('user:')) personalScopes.add(scope);
   for (const scope of personalScopes) {
     rows.push({ scope, kind: 'personal', name: 'Personal', path: '', depth: 0, count: count(scope) });
   }
@@ -218,7 +249,7 @@ export function shapeCanvasData({ who = null, nodes = [], listing, filters = {},
   };
   walk(null, 0);
 
-  for (const scope of Object.keys(groups).sort()) {
+  for (const scope of [...new Set([...Object.keys(groups), ...known])].sort()) {
     if (personalScopes.has(scope) || visited.has(scope)) continue;
     const unlisted = scope.startsWith(NODE_PREFIX);
     rows.push({
@@ -227,14 +258,18 @@ export function shapeCanvasData({ who = null, nodes = [], listing, filters = {},
     });
   }
 
+  // Whether more memories follow this page, and the cursor that fetches them.
+  const more = listing?.has_more === true && typeof listing.next_cursor === 'string' && listing.next_cursor.length > 0;
   return {
     principal,
     tenant: who?.tenant ?? null,
     rows,
     groups,
     total,
-    truncated: listing?.has_more === true,
-    limit: selected.limit,
+    has_more: more,
+    next_cursor: more ? listing.next_cursor : null,
+    // The search covers every memory when the gateway applied it, and only the loaded ones otherwise.
+    server_search: Boolean(needle) && searched,
     warnings,
     updatedAt: new Date().toISOString(),
   };
@@ -257,7 +292,7 @@ export function summarizeCanvasData(data, { maxItems = 100, maxChars = 1000 } = 
   return {
     principal: data.principal,
     total: data.total,
-    truncated: data.truncated || memories.length < data.total,
+    truncated: data.has_more || memories.length < data.total,
     scopes: data.rows.map(({ scope, kind, name, path, count }) => ({ scope, kind, name, path, count })),
     memories,
     warnings: data.warnings,

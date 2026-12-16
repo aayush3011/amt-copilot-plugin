@@ -148,12 +148,13 @@ export async function startCanvasServer({ gateway: gatewayOptions = {}, roots = 
         case 'POST /api/telemetry/invitation-preference':
           return sendJson(res, 200, await getReview().invitationSettings(await readJson(req)));
         case 'GET /api/memory': {
+          // One page per request: a `cursor` continues the listing the filters started, and `known_scope`
+          // names the scopes the panel already shows so their rows stay in the tree.
           const data = await loadCanvasData(getGateway(), {
             search: url.searchParams.get('search') ?? '',
             memoryTypes: url.searchParams.getAll('memory_types'),
             includeSuperseded: url.searchParams.get('include_superseded') === 'true',
-            limit: url.searchParams.get('limit'),
-          });
+          }, { cursor: url.searchParams.get('cursor') || undefined, knownScopes: url.searchParams.getAll('known_scope') });
           return sendJson(res, 200, data);
         }
         case 'GET /api/import/sessions': {

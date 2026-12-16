@@ -2,6 +2,7 @@
 // escaped before it reaches the DOM, and API calls carry the per-server capability token.
 import { REVIEW_PANEL, REVIEW_SCRIPT } from './review-panel.mjs';
 import { INVITATION_PANEL, INVITATION_SCRIPT } from './invitation-panel.mjs';
+import { LISTING_SCRIPT } from './listing-panel.mjs';
 
 export function renderPanel({ token, nonce }) {
   return `<!doctype html>
@@ -85,6 +86,9 @@ export function renderPanel({ token, nonce }) {
   summary { cursor: pointer; width: fit-content; font-size: 12px; font-weight: 600; color: var(--mh-muted); }
   pre { white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
   .empty { color: var(--mh-muted); padding: 22px; text-align: center; }
+  .more-row { display: flex; justify-content: center; margin: 4px 0 12px; }
+  .more-row[hidden] { display: none; }
+  .more-row button { width: auto; min-width: 140px; }
   code { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
   .overlay { position: fixed; inset: 0; background: color-mix(in srgb, #000 45%, transparent); display: none; align-items: center; justify-content: center; z-index: 10; }
   .overlay.show { display: flex; }
@@ -165,12 +169,11 @@ ${INVITATION_PANEL}
       </button>
     </div>
     <div id="filterPanel" class="filter-panel" hidden>
-      <label for="search">Search</label><input id="search" placeholder="Content, node, id or tag" />
+      <label for="search">Search</label><input id="search" placeholder="Text in a memory" />
       <label for="memoryType">Memory type</label>
       <select id="memoryType">
-        <option value="">All</option><option value="fact">Fact</option><option value="episodic">Episodic</option><option value="procedural">Procedural</option>
+        <option value="">All</option><option value="fact">Fact</option><option value="episodic">Episodic</option><option value="procedural">Procedural</option><option value="insight">Insight</option>
       </select>
-      <label for="limit">Newest memories to load (1-200)</label><input id="limit" type="number" min="1" max="200" value="200" />
       <div class="checkline"><input id="includeSuperseded" type="checkbox" /><label for="includeSuperseded" style="margin:0">Include superseded</label></div>
       <button id="apply" type="button">Apply filters</button>
     </div>
@@ -180,7 +183,7 @@ ${INVITATION_PANEL}
       <input id="autoRefresh" type="range" min="0" max="300" step="5" value="15" />
       <span id="autoRefreshValue" class="range-value">15s</span>
     </div>
-    <div class="hint">0 turns auto-refresh off. Promotion and extraction run in the background, so new memories can appear without any action here.</div>
+    <div class="hint">0 turns auto-refresh off. Promotion and extraction run in the background, so new memories can appear without any action here. It pauses after Show more so the list does not jump; select Refresh to start over.</div>
 
     <div class="scopes-head">
       <h3>Where your memories live</h3>
@@ -194,6 +197,7 @@ ${INVITATION_PANEL}
     <div id="error" class="notice err" role="alert" hidden></div>
     <div id="notices" class="notice" hidden></div>
     <div id="cards"></div>
+    <div id="moreRow" class="more-row" hidden><button id="showMore" type="button">Show more</button></div>
   </section>
 </main>
 ${REVIEW_PANEL}
@@ -208,7 +212,8 @@ ${REVIEW_PANEL}
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const ICONS = { personal: '&#9679;', root: '&#9670;', node: '&#9632;', unlisted: '&#9675;', other: '&#9675;' };
-  const state = { data: null, selected: null, filters: { search: '', memoryTypes: [], limit: 200, includeSuperseded: false }, loading: false };
+  const state = { data: null, selected: null, filters: { search: '', memoryTypes: [], includeSuperseded: false },
+    version: 0, pages: 0, loading: false, loadingMore: false };
 
   function rowFor(scope) {
     return (state.data?.rows || []).find(row => row.scope === scope) || null;
@@ -282,14 +287,16 @@ ${REVIEW_PANEL}
     $('tree').innerHTML = treeHtml();
     $('showAll').setAttribute('aria-pressed', String(!state.selected));
     const list = visible();
-    $('heading').textContent = rowLabel(rowFor(state.selected)) + ' (' + list.length + ')';
+    $('heading').textContent = rowLabel(rowFor(state.selected)) + ' (' + list.length + (data.has_more ? '+' : '') + ')';
     $('cards').innerHTML = list.length ? list.map(card).join('')
       : '<div class="empty">' + (state.selected ? 'No memories in this scope yet.' : 'No memories to show yet.') + '</div>';
     const notes = [...(data.warnings || [])];
-    if (data.truncated) notes.push('Showing the newest ' + data.limit + ' memories you can read. Use filters to narrow the list.');
+    const searchNoted = searchNote(data);
+    if (searchNoted) notes.push(searchNoted);
     $('notices').innerHTML = notes.map(esc).join('<br>');
     $('notices').hidden = notes.length === 0;
-    const active = [state.filters.search, state.filters.memoryTypes.length, state.filters.includeSuperseded, state.filters.limit !== 200].filter(Boolean).length;
+    $('moreRow').hidden = !data.has_more;
+    const active = [state.filters.search, state.filters.memoryTypes.length, state.filters.includeSuperseded].filter(Boolean).length;
     $('filterCount').textContent = String(active);
     $('filterCount').hidden = active === 0;
   }
@@ -307,38 +314,8 @@ ${REVIEW_PANEL}
     return 'Memory House request failed (HTTP ' + response.status + ').';
   }
 
-  function query() {
-    const params = new URLSearchParams({ limit: String(state.filters.limit) });
-    if (state.filters.search) params.set('search', state.filters.search);
-    for (const type of state.filters.memoryTypes) params.append('memory_types', type);
-    if (state.filters.includeSuperseded) params.set('include_superseded', 'true');
-    return params;
-  }
-
-  async function load() {
-    if (state.loading) return;
-    state.loading = true;
-    $('refresh').disabled = true;
-    try {
-      const response = await fetch('/api/memory?' + query(), { headers: HEADERS, cache: 'no-store' });
-      if (response.status === 401) {
-        showError('Not signed in to Memory House. Run <code>/mh-login</code> in a chat, then select Refresh.');
-        return;
-      }
-      if (!response.ok) { showError(esc(await errorText(response))); return; }
-      state.data = await response.json();
-      if (state.selected && !rowFor(state.selected)) state.selected = null;
-      showError('');
-      render();
-    } catch {
-      showError('Could not reach the Memory House canvas. Close and reopen it if this continues.');
-    } finally {
-      state.loading = false;
-      $('refresh').disabled = false;
-    }
-  }
-
-  $('refresh').addEventListener('click', load);
+  $('refresh').addEventListener('click', () => load());
+  $('showMore').addEventListener('click', () => load({ more: true }));
   $('filterToggle').addEventListener('click', () => {
     const panel = $('filterPanel');
     panel.hidden = !panel.hidden;
@@ -346,14 +323,11 @@ ${REVIEW_PANEL}
   });
   $('apply').addEventListener('click', () => {
     const type = $('memoryType').value;
-    const limit = Number($('limit').value);
     state.filters = {
       search: $('search').value.trim(),
       memoryTypes: type ? [type] : [],
-      limit: Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 200,
       includeSuperseded: $('includeSuperseded').checked,
     };
-    $('limit').value = String(state.filters.limit);
     load();
   });
   $('search').addEventListener('keydown', event => { if (event.key === 'Enter') $('apply').click(); });
@@ -413,7 +387,7 @@ ${REVIEW_PANEL}
     modal.innerHTML = '<h2>Import from ' + esc(info.label) + '</h2>' +
       '<div class="choice"><button type="button" id="k-memory"><span class="t">' + esc(info.memory) + '</span><span class="d">' + esc(info.memoryText) + '</span></button>' +
       '<button type="button" id="k-sessions"><span class="t">Recent sessions</span><span class="d">' + esc(info.sessionText) + '</span></button></div>' +
-      '<div class="msg" style="margin-top:10px">Imports go to your personal memories. Text is filtered for credentials first; original timestamps are not kept.</div>' +
+      '<div class="msg" style="margin-top:10px">Imports go to your personal memories. Text is filtered for credentials first. Each session message keeps the time it was sent; saved memories carry no times.</div>' +
       '<div class="bar"><span id="k-msg" class="msg"></span><span class="spacer"></span><button type="button" class="ghost" id="k-back">Back</button><button type="button" class="ghost" id="k-cancel">Cancel</button></div>';
     $('k-back').onclick = openChoice;
     $('k-cancel').onclick = close;
@@ -503,7 +477,9 @@ ${REVIEW_PANEL}
     const value = Math.min(Math.max(Number(seconds) || 0, 0), 300);
     $('autoRefreshValue').textContent = value ? value + 's' : 'off';
     if (timer) clearInterval(timer);
-    timer = value ? setInterval(() => { if (!document.hidden && !$('memoryView').hidden) load(); }, value * 1000) : null;
+    timer = value ? setInterval(() => {
+      if (!document.hidden && !$('memoryView').hidden && refreshDue()) load();
+    }, value * 1000) : null;
   }
   $('autoRefresh').addEventListener('input', event => {
     const value = Math.min(Math.max(Number(event.target.value) || 0, 0), 300);
@@ -511,6 +487,7 @@ ${REVIEW_PANEL}
   });
   $('autoRefresh').addEventListener('change', event => setAutoRefresh(event.target.value));
 
+  ${LISTING_SCRIPT}
   ${REVIEW_SCRIPT}
   ${INVITATION_SCRIPT}
 

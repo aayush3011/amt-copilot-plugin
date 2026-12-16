@@ -5,17 +5,23 @@ import { atomicJson, ensureDirectory, inspect, owned, readState as readFile, rem
 import { acquireEntraToken, clearEntraCache } from './entra.mjs';
 import { resolveLoginTenant } from './tenant.mjs';
 import { clearCaptureQueue } from './capture-queue.mjs';
+import { REQUEST_ID } from './close.mjs';
 import { clearTelemetry, telemetryAllowed, validTelemetryEvent, validateEnrollment } from './telemetry.mjs';
 import { validFeedback, validRetrievalId } from './feedback.mjs';
 
 export { MemoryHouseError } from './config.mjs';
 
 const credentialLimit = 32 * 1024;
-export const MEMORY_TYPES = Object.freeze(['fact', 'episodic', 'procedural']);
-export const MEMORY_LIST_LIMITS = Object.freeze({ maxCount: 200, defaultCount: 50, pageSize: 50 });
+// The gateway also lists insights, but only when a request names them. Search accepts just the first three,
+// so this list is for listing only.
+export const LISTING_MEMORY_TYPES = Object.freeze(['fact', 'episodic', 'procedural', 'insight']);
+// The gateway's largest page. It binds each cursor to the page size and filters that produced it.
+export const MEMORY_PAGE_SIZE = 50;
 const SEARCH_LIMITS = Object.freeze({ queryBytes: 16 * 1024, maxTopK: 50 });
 const CAPTURE_LIMITS = Object.freeze({ threadBytes: 256, requestBytes: 256 * 1024, items: 50 });
 const CURSOR_CHARS = 8192;
+// The longest text the gateway's content search takes, counted in characters of the trimmed text.
+const CONTENT_SEARCH_CHARS = 4096;
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const OBJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
 const CLIENT_VERSION = typeof __MEMORY_HOUSE_VERSION__ === 'string' ? __MEMORY_HOUSE_VERSION__ : 'source';
@@ -92,13 +98,12 @@ function jsonObject(raw, operation) {
 }
 
 const PROBLEM_CODE = /^[a-z][a-z\d_]{0,63}$/i;
-const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
- * What an error body says, without its text: a problem+json `code` and retry delay, or, for a request
- * the engine finished as failed (`{request_id, status: "failed"}`), that request's ID and its error
- * code, if it has one: a request whose every write failed has none, only failed items. Only these short
- * identifiers and a number are kept.
+ * What an error body says, without its text: a problem+json `code` and retry delay, the names of query
+ * fields the gateway refused as unknown (`extraForbidden`), or, for a request the engine finished as failed
+ * (`{request_id, status: "failed"}`), that request's ID and its error code, if it has one: a request whose
+ * every write failed has none, only failed items. Only these short identifiers and a number are kept.
  */
 async function problemDetails(response, reader, limit = 8 * 1024) {
   const details = {};
@@ -123,6 +128,12 @@ async function problemDetails(response, reader, limit = 8 * 1024) {
     if (typeof problem?.code === 'string' && PROBLEM_CODE.test(problem.code)) details.problem = problem.code.toLowerCase();
     if (details.retryAfterSeconds === undefined && Number.isFinite(problem?.retry_after)
       && problem.retry_after >= 0 && problem.retry_after <= 86_400) details.retryAfterSeconds = problem.retry_after;
+    if (Array.isArray(problem?.errors)) {
+      const unknown = problem.errors.slice(0, 20).flatMap(issue => isObject(issue) && issue.type === 'extra_forbidden'
+        && Array.isArray(issue.loc) && issue.loc[0] === 'query' && typeof issue.loc[1] === 'string' && PROBLEM_CODE.test(issue.loc[1])
+        ? [issue.loc[1]] : []);
+      if (unknown.length) details.extraForbidden = unknown;
+    }
     if (typeof problem?.request_id === 'string' && problem.status === 'failed') {
       const code = isObject(problem.error) && typeof problem.error.code === 'string' && PROBLEM_CODE.test(problem.error.code)
         ? problem.error.code.toLowerCase() : null;
@@ -473,6 +484,47 @@ export function createClient(options = {}) {
   }
 
   /**
+   * Tell Memory House that a conversation ended, so it extracts the thread's remaining turns and writes
+   * its open episode instead of waiting for a turn that never comes. Sends no body. The gateway queues the
+   * close and answers with its request (`{ request_id, kind, status, ... }`); a job finishes it later, and
+   * it can fail (see `closeThreadStatus`). A repeated request with the same idempotency key replays, a
+   * failed close too, so a close that failed needs a new key; the replay of a failed one is an HTTP error
+   * that carries `requestFailure`. A gateway without the route answers 404. `binding` is checked as for
+   * `capture`: only the account that queued the close sends it.
+   */
+  async function closeThread(thread, { idempotencyKey, binding: expected } = {}) {
+    const id = threadId(thread);
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey))) {
+      throw fail('INVALID_PAYLOAD', 'A close idempotency key must be a short ASCII identifier.');
+    }
+    const access = await currentAccess();
+    if (expected !== undefined && (signedInObjectId === null || expected !== queueBinding() || access.objectId !== signedInObjectId)) {
+      throw fail('NOT_SIGNED_IN', 'This close was queued for another or an unverified Memory House account; it was not sent.');
+    }
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
+    return (await requestUrl(`${config.gatewayBase}/threads/${encodeURIComponent(id)}/close`, {
+      token: access.accessToken, operation: 'close', headers, readProblem: 64 * 1024, allowEmpty: true,
+    })).data;
+  }
+
+  /**
+   * What became of a close the gateway queued: the request's record, `{ request_id, kind, status, error?, ... }`
+   * with a status of queued, running, succeeded, partial or failed. A close that failed is data here, not an
+   * HTTP error. The gateway keeps a request for 24 hours; one it does not know is a 404 with the problem
+   * `request_not_found`. `binding` is checked as for `closeThread`.
+   */
+  async function closeThreadStatus(thread, requestId, { binding } = {}) {
+    const id = threadId(thread);
+    if (typeof requestId !== 'string' || !REQUEST_ID.test(requestId)) {
+      throw fail('INVALID_PAYLOAD', 'A close request ID must be a short ASCII identifier.');
+    }
+    const token = await boundToken(binding, 'This close was queued for another or an unverified Memory House account; its status was not read.');
+    return (await requestUrl(`${config.gatewayBase}/threads/${encodeURIComponent(id)}/close/${encodeURIComponent(requestId)}`, {
+      method: 'GET', token, operation: 'close status', readProblem: true,
+    })).data;
+  }
+
+  /**
    * The current sign-in for queued captures, from local state only: `{ binding, generation, tenantId,
    * accountBound }`, or null when signed out or never signed in. Throws when the sign-in state cannot
    * be read. Only turns queued while `accountBound` is true can be sent.
@@ -528,10 +580,10 @@ export function createClient(options = {}) {
     return data;
   }
 
-  async function boundToken(expected) {
+  async function boundToken(expected, message = 'Telemetry or search belongs to another or unverified account; no request was sent.') {
     const access = await currentAccess();
     if (expected !== undefined && (signedInObjectId === null || expected !== queueBinding() || access.objectId !== signedInObjectId)) {
-      throw fail('NOT_SIGNED_IN', 'Telemetry or search belongs to another or unverified account; no request was sent.');
+      throw fail('NOT_SIGNED_IN', message);
     }
     return access.accessToken;
   }
@@ -611,38 +663,37 @@ export function createClient(options = {}) {
     return data;
   }
 
+  /**
+   * One page of the newest memories, personal and from every Space the caller can read. `cursor` (a
+   * `next_cursor` from an earlier page) continues that listing, so it is sent with the same filters, and
+   * with the same `content_contains`: only memories whose content contains that text, ignoring case. A page
+   * can hold fewer than a full page of items while `has_more` is still true. A gateway that predates
+   * `content_contains` refuses it with 422 and `extraForbidden: ['content_contains']` on the error.
+   */
   async function getMemories(options = {}) {
-    if (!isObject(options) || Object.keys(options).some(key => !['recent_k', 'memory_types', 'include_superseded'].includes(key))) {
-      throw fail('INVALID_PAYLOAD', 'Memory listing accepts only a count, memory types and superseded visibility.');
+    if (!isObject(options) || Object.keys(options).some(key => !['memory_types', 'include_superseded', 'cursor', 'content_contains'].includes(key))) {
+      throw fail('INVALID_PAYLOAD', 'Memory listing accepts only memory types, superseded visibility, a content search and a continuation cursor.');
     }
-    const { recent_k, memory_types = [], include_superseded = false } = options;
-    if ((recent_k !== undefined && (!Number.isSafeInteger(recent_k) || recent_k < 1 || recent_k > MEMORY_LIST_LIMITS.maxCount))
-      || !Array.isArray(memory_types) || memory_types.length > MEMORY_TYPES.length || memory_types.some(value => !MEMORY_TYPES.includes(value))
-      || typeof include_superseded !== 'boolean') {
-      throw fail('INVALID_PAYLOAD', 'Memory listing requires a count from 1 to 200, supported memory types and a boolean superseded filter.');
+    const { memory_types = [], include_superseded = false, cursor, content_contains } = options;
+    const search = typeof content_contains === 'string' ? content_contains.trim() : content_contains;
+    if (!Array.isArray(memory_types) || memory_types.length > LISTING_MEMORY_TYPES.length
+      || memory_types.some(value => !LISTING_MEMORY_TYPES.includes(value)) || typeof include_superseded !== 'boolean'
+      || (search !== undefined && (typeof search !== 'string' || !search || [...search].length > CONTENT_SEARCH_CHARS))
+      || (cursor !== undefined && (typeof cursor !== 'string' || !cursor || cursor.length > CURSOR_CHARS))) {
+      throw fail('INVALID_PAYLOAD', 'Memory listing requires supported memory types, a boolean superseded filter, a content search of 1 to '
+        + `${CONTENT_SEARCH_CHARS} characters and a valid cursor.`);
     }
-    const requested = recent_k ?? MEMORY_LIST_LIMITS.defaultCount;
-    // The gateway binds each cursor to page_size, so every page of one listing uses the same size.
-    const pageSize = Math.min(requested, MEMORY_LIST_LIMITS.pageSize);
-    const filters = new URLSearchParams({ page_size: String(pageSize) });
-    for (const type of new Set(memory_types)) filters.append('memory_types', type);
-    if (include_superseded) filters.set('include_superseded', 'true');
+    const query = new URLSearchParams({ page_size: String(MEMORY_PAGE_SIZE) });
+    for (const type of new Set(memory_types)) query.append('memory_types', type);
+    if (include_superseded) query.set('include_superseded', 'true');
+    if (search !== undefined) query.set('content_contains', search);
+    if (cursor !== undefined) query.set('cursor', cursor);
     const token = await getAccessToken();
-    const items = [];
-    let cursor;
-    let hasMore = false;
-    for (let page = 0; page < Math.ceil(requested / pageSize); page++) {
-      const query = new URLSearchParams(filters);
-      if (cursor) query.set('cursor', cursor);
-      const { data } = await requestUrl(`${config.gatewayBase}/memories?${query}`, { method: 'GET', token, operation: 'listing' });
-      const current = listingPage(data);
-      items.push(...current.items);
-      hasMore = current.has_more;
-      cursor = current.next_cursor;
-      if (!hasMore) break;
-    }
-    const listed = items.slice(0, requested);
-    return { items: listed, count: listed.length, has_more: hasMore || items.length > requested };
+    const { data } = await requestUrl(`${config.gatewayBase}/memories?${query}`, {
+      method: 'GET', token, operation: 'listing', readProblem: true,
+    });
+    const page = listingPage(data);
+    return { items: page.items, count: page.items.length, has_more: page.has_more, next_cursor: page.has_more ? page.next_cursor : null };
   }
 
   async function status() {
@@ -657,6 +708,6 @@ export function createClient(options = {}) {
     }
   }
 
-  return Object.freeze({ config, getAccessToken, login, logout, capture, captureIdentity, recordAccount, search, getMemories, status,
+  return Object.freeze({ config, getAccessToken, login, logout, capture, closeThread, closeThreadStatus, captureIdentity, recordAccount, search, getMemories, status,
     telemetryEnrollment, telemetrySubmit, telemetryReview });
 }

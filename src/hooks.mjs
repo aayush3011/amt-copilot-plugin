@@ -4,7 +4,10 @@ import { chmod, lstat, mkdir, open, opendir, unlink } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createCacheProtection } from './cache-protection.mjs';
-import { conversationKey, enqueueTurns, launchFlushProcess, queueFailure, startCaptureFlush } from './capture-queue.mjs';
+import {
+  clearSkippedReply, conversationKey, enqueueClose, enqueueTurns, launchFlushProcess, markSkippedReply, queueFailure, startCaptureFlush,
+  takeSkippedReply,
+} from './capture-queue.mjs';
 import { sameFile } from './state.mjs';
 import { recordRecallTelemetry, TELEMETRY_NOTICE, TELEMETRY_OPT_OUT, telemetryPending, telemetrySnapshot } from './telemetry.mjs';
 
@@ -57,6 +60,24 @@ const PRIVATE_TAGS = [
   'available_skills', 'current_datetime', 'cross_session_message', 'task-notification',
   'task_notification', 'subagent_result', 'analysis', 'thinking', 'think', 'reasoning',
   'tool_result', 'tool-result', 'tool_response', 'tool-response', 'tool_output', 'tool-output',
+  'recent_tool_evidence',
+];
+// Prompts that a host or an earlier plugin version sends in place of the user. Each is matched by its
+// distinctive opening lines, as the CLI builds them, so a message that only mentions one is kept.
+const HOST_PROMPTS = [
+  // The independent completion review of an autopilot objective.
+  /(?:^|\n)[ \t]*Independently verify whether this autopilot objective has been fully satisfied\.[ \t]*\n+[ \t]*<objective>/,
+  // The autopilot continuation nudge, with or without its control-message line and the notices before it.
+  /(?:^|\n)[ \t]*You have not yet marked the task as complete using the task_complete tool\.[^\n]*\n+[ \t]*IMPORTANT: Do NOT call task_complete if:/,
+];
+// The objective nudge has a variable middle, so it is checked in two steps instead of one lazy match.
+const OBJECTIVE_NUDGE_START = /(?:^|\n)[ \t]*Active autopilot objective:[ \t]*\n/;
+const OBJECTIVE_NUDGE_END = /\n[ \t]*Continue toward this objective in the next useful checkpoint\./;
+// The one-time cleanup prompt that early installation guides had people paste into a chat. It is often
+// pasted inside a longer message, so the message is dropped when both of its sentences are present.
+const CLEANUP_PROMPT = [
+  /\bI am upgrading the Copilot memory plugin from the old\s+["“']?amt-memory["”']?\s+to the new\s+["“']?memory-house["”']?\./,
+  /\bBefore doing anything else, ask me exactly this and wait for my reply:/,
 ];
 const SECRET_LABEL = '(?:authorization|(?:AMT[_-]|MH[_-]|MEMORY_HOUSE[_-])?'
   + '(?:access[_-]?token|refresh[_-]?token|hook[_-]?token|enrollment[_-]?code)|'
@@ -118,6 +139,17 @@ function validIdentifier(value) {
     && Buffer.byteLength(value, 'utf8') <= 256
     && !/[\u0000-\u0020\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value)
     && value === Buffer.from(value, 'utf8').toString('utf8');
+}
+
+// Copilot CLI builds before November 2026 fire sessionEnd after every response, with reason complete (or error),
+// and the session goes on. A hook that reports one of these reasons does not end the conversation, so it is not
+// closed: the engine still ends it by its idle gap, as it ends one whose host never sent a sessionEnd.
+const PER_RESPONSE_END_REASONS = new Set(['complete', 'error']);
+
+/** Whether a session-end hook marks the end of the conversation, as it does unless it reports a per-response reason. */
+function endsConversation(payload) {
+  return !(isObject(payload) && typeof payload.reason === 'string'
+    && PER_RESPONSE_END_REASONS.has(payload.reason.toLowerCase()));
 }
 
 function isSubagent(payload) {
@@ -249,6 +281,22 @@ function textBlocks(value, allowed = ['text', 'output_text']) {
   return text;
 }
 
+/** Whether text with its runtime envelopes and controls already removed is a host prompt. */
+function hostPrompt(text) {
+  if (HOST_PROMPTS.some(pattern => pattern.test(text)) || CLEANUP_PROMPT.every(pattern => pattern.test(text))) return true;
+  const start = OBJECTIVE_NUDGE_START.exec(text);
+  return start !== null && OBJECTIVE_NUDGE_END.test(text.slice(start.index + start[0].length - 1));
+}
+
+/**
+ * Whether a prompt is host text that no one typed (an autopilot review or continuation prompt, or the
+ * old cleanup prompt). Capture and import drop it, and the reply to it, which answers no one.
+ */
+export function isHarnessPrompt(value) {
+  return typeof value === 'string'
+    && hostPrompt(cleanControls(stripBlocks(value.slice(0, HOOK_LIMITS.inputChars), PRIVATE_TAGS)));
+}
+
 /** Runtime envelopes, controls and credentials removed, without a size limit; '' when nothing is left. */
 function cleanMessage(value) {
   if (typeof value !== 'string') return '';
@@ -257,6 +305,7 @@ function cleanMessage(value) {
   if (/^\s*(?:\/(?:memory-house:)?mh-telemetry|\$memory-house:mh-telemetry)(?:\s+(?:notice|status|enable|disable))?\s*$/.test(value)) return '';
   value = value.replaceAll(TELEMETRY_NOTICE, '').replaceAll(TELEMETRY_OPT_OUT, '');
   let clean = cleanControls(stripBlocks(value, PRIVATE_TAGS));
+  if (hostPrompt(clean)) return '';
   clean = redactSecrets(clean).trim();
   const remainder = clean.replace(/\[REDACTED\]/g, '')
     .replace(new RegExp(`\\b${SECRET_LABEL}\\b`, 'gi'), '')
@@ -654,9 +703,12 @@ function captureQueue(normalized, client, { env, clock, log, protection, launchF
     log('capture:sign-in-state-unreadable');
     return null;
   }));
+  const conversation = () => ({ stateDir: config.stateDir, gatewayBase: config.gatewayBase, threadId: normalized.threadId });
   return {
     /** Queue one turn, or the parts of one long message in order. */
     async add(role, contents) {
+      // A new prompt ends the mark that an earlier host prompt left, even when capture drops this one too.
+      if (role === 'user' && usable && normalized.threadId) await clearSkippedReply(conversation()).catch(() => {});
       const parts = (Array.isArray(contents) ? contents : [contents]).filter(Boolean);
       if (!parts.length) {
         log(`capture:${role}:skipped:empty-or-scaffolding`);
@@ -681,6 +733,56 @@ function captureQueue(normalized, client, { env, clock, log, protection, launchF
         log(parts.length > 1 ? `capture:${role}:queued:${parts.length}-parts` : `capture:${role}:queued`);
       } catch (error) {
         log(`capture:${role}:failed:queue-${queueFailure(error)}`);
+      }
+    },
+    /** The latest prompt was host text that capture dropped, so the reply to it is dropped too. */
+    async skipReply() {
+      const current = usable && normalized.threadId ? await signedIn() : null;
+      if (!current) {
+        log('capture:user:skipped:not-signed-in');
+        return;
+      }
+      try {
+        await markSkippedReply({ ...conversation(), clock });
+        log('capture:user:skipped:host-prompt');
+      } catch (error) {
+        log(`capture:user:failed:mark-${queueFailure(error)}`);
+      }
+    },
+    /** Whether this reply answers dropped host text. The mark ends with it. */
+    async replySkipped() {
+      if (!usable || !normalized.threadId) return false;
+      try {
+        return await takeSkippedReply({ ...conversation(), clock });
+      } catch (error) {
+        log(`capture:agent:failed:mark-${queueFailure(error)}`);
+        return false;
+      }
+    },
+    /**
+     * Queue the end of this conversation behind its turns. The sender closes it once they were delivered,
+     * so Memory House writes its open episode now instead of after the idle gap.
+     */
+    async close() {
+      // A reply still owed to dropped host text will not come now.
+      if (usable && normalized.threadId) await clearSkippedReply(conversation()).catch(() => {});
+      const current = usable && normalized.threadId ? await signedIn() : null;
+      if (!current) {
+        log('capture:close:skipped:not-signed-in');
+        return;
+      }
+      try {
+        const sealer = protection
+          ?? createCacheProtection({ ...config, tenantId: current.tenantId }, { env, purpose: 'capture-queue' });
+        await enqueueClose({
+          stateDir: config.stateDir, gatewayBase: config.gatewayBase, protection: sealer, account: current.binding,
+          threadId: normalized.threadId, clock,
+          // Re-checked under the queue lock, so a logout that already purged the queue is not undone.
+          confirm: async () => (await readIdentity())?.binding === current.binding,
+        });
+        log('capture:close:queued');
+      } catch (error) {
+        log(`capture:close:failed:queue-${queueFailure(error)}`);
       }
     },
     async flush({ force = false } = {}) {
@@ -958,6 +1060,9 @@ export async function runHook(options = {}) {
   switch (normalized.event) {
     case 'session-end':
       if (cache) await cache(async (_, save) => save(null));
+      // The conversation is over: queue its end behind its turns, and start the sender for both.
+      if (endsConversation(payload)) await captures.close();
+      else log('capture:close:skipped:session-continues');
       await captures.flush({ force: true });
       return {};
     case 'session-start':
@@ -965,10 +1070,13 @@ export async function runHook(options = {}) {
       await captures.flush({ force: true });
       return {};
     case 'user-prompt': {
-      const clean = cleanMessage(originalPrompt(payload));
+      const original = originalPrompt(payload);
+      const clean = cleanMessage(original);
       const query = truncateMiddleUtf8(clean, HOOK_LIMITS.queryBytes);
       // Queue the turn (a long prompt as its parts) and start the sender; recall never waits for the capture request.
-      const queued = captures.add('user', promptParts(clean)).then(() => captures.flush());
+      // Host text that no one typed is dropped, and the reply to it is too.
+      const queued = (!clean && isHarnessPrompt(original) ? captures.skipReply() : captures.add('user', promptParts(clean)))
+        .then(() => captures.flush());
       const context = cache ? await cache(async (previous, save) => {
         if (previous) {
           if (normalized.turnId && sameTurn(previous, normalized, query)) return '';
@@ -1021,8 +1129,11 @@ export async function runHook(options = {}) {
       return stripped !== base ? { modifiedTransformedPrompt: stripped } : {};
     }
     case 'assistant-stop': {
-      const content = sanitizeMessage(await assistantText(normalized, payload, client, log));
-      await captures.add('agent', content);
+      if (await captures.replySkipped()) {
+        log('capture:agent:skipped:host-prompt');
+      } else {
+        await captures.add('agent', sanitizeMessage(await assistantText(normalized, payload, client, log)));
+      }
       if (cache) await cache(async (state, save) => {
         if (sameTurn(state, normalized)) await save({ ...state, query: '', context: '', closed: true });
       });

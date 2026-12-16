@@ -213,14 +213,22 @@ test('payload checks reject extra maintainer files and empty directories', async
 
 test('packaged mh commands match their directories, the remote MCP tools and the sign-in helper', async t => {
   const root = await rootSnapshot(t);
-  assert.deepEqual((await readdir(join(root, 'skills'))).sort(), ['mh-login', 'mh-logout', 'mh-memory', 'mh-show', 'mh-status', 'mh-telemetry', 'use-memory']);
-  for (const [name, tool] of [['mh-login', 'runtime/auth.mjs'], ['mh-logout', 'runtime/auth.mjs'], ['mh-status', 'runtime/auth.mjs'], ['mh-telemetry', 'runtime/auth.mjs'], ['mh-memory', 'search_memories'], ['mh-show', 'get_memories'], ['use-memory', 'search_memories']]) {
+  assert.deepEqual((await readdir(join(root, 'skills'))).sort(), ['mh-export', 'mh-login', 'mh-logout', 'mh-memory', 'mh-show', 'mh-status', 'mh-telemetry', 'use-memory']);
+  for (const [name, tool] of [['mh-login', 'runtime/auth.mjs'], ['mh-logout', 'runtime/auth.mjs'], ['mh-status', 'runtime/auth.mjs'], ['mh-telemetry', 'runtime/auth.mjs'], ['mh-export', 'runtime/memories.mjs'], ['mh-memory', 'search_memories'], ['mh-show', 'get_memories'], ['use-memory', 'search_memories']]) {
     const source = await readFile(join(root, 'skills', name, 'SKILL.md'), 'utf8');
     assert.match(source, new RegExp(`^name: ${name}$`, 'm'));
     assert.ok(source.includes(`\`${tool}\``));
     assert.doesNotMatch(source, /^disable-model-invocation:/m);
     if (['mh-login', 'mh-logout'].includes(name)) assert.match(source, /only for an explicit user request/);
   }
+  const exportSkill = await readFile(join(root, 'skills/mh-export/SKILL.md'), 'utf8');
+  assert.match(exportSkill, /only for an explicit user request/);
+  assert.match(exportSkill, /runtime\/memories\.mjs" export --out/);
+  assert.match(exportSkill, /never overwrites an existing file/);
+  assert.match(exportSkill, /session's files folder/);
+  assert.match(exportSkill, /Claude Code and Codex have no session files folder\. Ask the user for a path/);
+  assert.match(exportSkill, /--include-superseded/);
+  assert.match(exportSkill, /memories never pass\s+through you/);
   const loginSkill = await readFile(join(root, 'skills/mh-login/SKILL.md'), 'utf8');
   assert.match(loginSkill, /Never display, read or copy access tokens/);
   assert.match(loginSkill, /runtime\/auth\.mjs" login/);
@@ -252,6 +260,28 @@ test('packaged mh commands match their directories, the remote MCP tools and the
   assert.match(extension, /id: 'memory-house'/);
   assert.doesNotMatch(extension, /console\.\w+\(/);
   await access(join(root, 'runtime/canvas.mjs'));
+});
+
+test('the packaged export helper writes a private file from the installed runtime and prints only its path and count', async t => {
+  const gateway = await mockGateway(t);
+  const env = await isolatedEnvironment(t);
+  const root = await rootSnapshot(t, { deployment: fixtureDeployment(gateway.base) });
+  await signIn('copilot', env, root);
+  gateway.state.memories = Array.from({ length: 60 }, (_, index) => ({
+    id: `exported-${index}`, space_key: 'user:fixture', memory_type: index % 2 ? 'insight' : 'fact', content: `Private export note ${index}.`,
+  }));
+  const folder = join(env.HOME, 'exports');
+  await mkdir(folder);
+  const helper = (...args) => run(process.execPath, [join(root, 'runtime/memories.mjs'), ...args], { env, cwd: env.HOME, timeout: 30_000 });
+  const { stdout } = await helper('export', '--out', folder);
+  const result = JSON.parse(stdout);
+  assert.deepEqual(Object.keys(result), ['path', 'count']);
+  assert.equal(result.count, 60);
+  assert.doesNotMatch(stdout, /Private export note/);
+  assert.deepEqual(JSON.parse(await readFile(result.path, 'utf8')).memories, gateway.state.memories);
+  // An existing file is refused with a non-zero exit, and so is a call without a destination.
+  await assert.rejects(helper('export', '--out', result.path), error => error.code === 1 && JSON.parse(error.stdout).error.code === 'EXPORT_EXISTS');
+  await assert.rejects(helper(), error => error.code === 1 && JSON.parse(error.stdout).error.code === 'USAGE');
 });
 
 test('included runtime is reproducible, license-complete and in the Git-publishable tree', async t => {
@@ -522,7 +552,8 @@ test('a gateway outage leaves turns queued and encrypted until a later hook send
   gateway.state.captureStatus = 201;
   const ended = await hook('claude', 'SessionEnd', { ...session, hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' }, env, root);
   assert.deepEqual(ended.parsed, {});
-  await settled(env, () => gateway.state.turns.length >= 2);
+  // Not drained: the close the gateway accepted stays queued until its job is read.
+  await settled(env, () => gateway.state.turns.length >= 2, { drained: false });
   assert.deepEqual(gateway.state.turns.map(({ role, content }) => [role, content]),
     [['user', prompt], ['agent', 'OUTAGE_ANSWER_MARKER']]);
   // The failed request is resent with its idempotency key before the newer turn.
@@ -547,7 +578,8 @@ test('a memory reset during a send keeps the backlog, which is resent whole with
   assert.equal((await settled(env, () => true, { drained: false })).filter(queued).length, 2);
   gateway.state.captureProblem = null;
   await hook('codex', 'SessionEnd', { ...session, hook_event_name: 'SessionEnd' }, env, root);
-  await settled(env, () => gateway.state.turns.length >= 2);
+  // Not drained: the close the gateway accepted stays queued until its job is read.
+  await settled(env, () => gateway.state.turns.length >= 2, { drained: false });
   assert.deepEqual(gateway.state.turns.map(turn => turn.content), ['A request during a reset.', 'An answer during a reset.']);
   const sent = captures();
   assert.equal(sent.length, 3);
@@ -665,10 +697,13 @@ test('a conversation that cannot be stored never holds up another, and a turn th
   await writeFile(file, JSON.stringify({ ...header, firstFailedAt: header.firstFailedAt - 60 * 60 * 1000 }));
   gateway.state.conflictContent = null;
   await sessionEnd();
-  await settled(env, () => gateway.state.turns.length >= 2 && new Set(poisonKeys()).size >= 3);
+  // Not drained: the closes the gateway accepted stay queued until their jobs are read, which a session start does.
+  await settled(env, () => gateway.state.turns.length >= 2 && new Set(poisonKeys()).size >= 3, { drained: false });
   assert.deepEqual(gateway.state.turns.map(turn => turn.content), ['A healthy request', 'STALE-MARKER request']);
   assert.equal(new Set(requestsWith('STALE-MARKER').map(request => request.headers['idempotency-key'])).size, 1);
   assert.equal(new Set(poisonKeys()).size, 3);
+  await hook('claude', 'SessionStart', { session_id: 'later', hook_event_name: 'SessionStart' }, env, root);
+  await settled(env);
   assert.equal((await queueNames(env)).filter(queued).length, 0);
 });
 
@@ -691,17 +726,106 @@ test('a request that stores only some of a conversation\'s turns has only the ot
   gateway.state.failContent = 'POISON-MARKER';
   await sessionEnd();
   await settled(env, () => gateway.state.turns.length >= 2, { drained: false });
-  // The gateway answered 207: the turn after the failed one was stored, so only the failed one stays queued.
+  // The gateway answered 207: the turn after the failed one was stored, so only the failed one stays queued,
+  // and the end of the conversation waits behind it.
   assert.deepEqual(gateway.state.turns.map(turn => turn.content), ['First prompt', 'Second prompt']);
   assert.deepEqual(captures().at(-1).body.items.map(item => item.content), ['POISON-MARKER answer', 'Second prompt']);
-  assert.equal((await queueNames(env)).filter(queued).length, 1);
+  assert.equal((await queueNames(env)).filter(queued).length, 2);
+  assert.equal(gateway.state.closes.length, 0);
   gateway.state.failContent = null;
   await sessionEnd();
-  await settled(env, () => gateway.state.turns.length >= 3);
+  // The gateway accepted both closes, and their jobs finish later: they stay queued until a later run reads them.
+  await settled(env, () => gateway.state.turns.length >= 3 && gateway.state.closes.length >= 2, { drained: false });
   assert.deepEqual(gateway.state.turns.map(turn => turn.content), ['First prompt', 'Second prompt', 'POISON-MARKER answer']);
   const [batch, retry] = captures().slice(-2);
   assert.deepEqual(retry.body.items.map(item => item.content), ['POISON-MARKER answer']);
   assert.notEqual(retry.headers['idempotency-key'], batch.headers['idempotency-key']);
+  // Each session end closes the conversation once the turn it waited for is stored.
+  assert.deepEqual(gateway.state.closes.map(close => close.thread_id), ['mh:claude:partial', 'mh:claude:partial']);
+  assert.equal((await queueNames(env)).filter(queued).length, 2);
+  // The next session start reads each close's job, and the queue is empty.
+  await hook('claude', 'SessionStart', { session_id: 'later', hook_event_name: 'SessionStart' }, env, root);
+  await settled(env);
+  const reads = gateway.state.requests.filter(request => request.method === 'GET' && /\/close\/fixture-close-\d+$/.test(request.path));
+  assert.deepEqual(reads.map(request => request.path.split('/').pop()).sort(), ['fixture-close-1', 'fixture-close-2']);
+});
+
+test('session end closes the conversation after its turns, and a gateway without the route is left alone', async t => {
+  const gateway = await mockGateway(t);
+  const env = await isolatedEnvironment(t);
+  const root = await rootSnapshot(t, { deployment: fixtureDeployment(gateway.base) });
+  await signIn('claude', env, root);
+  const requests = () => gateway.state.requests.filter(request => request.path.endsWith('/memory') || request.path.endsWith('/close'));
+  const session = { session_id: 'closing' };
+  await hook('claude', 'UserPromptSubmit', { ...session, prompt: 'Prefer concise examples.' }, env, root);
+  await hook('claude', 'Stop', { ...session, last_assistant_message: 'Noted.' }, env, root);
+  const ended = await hook('claude', 'SessionEnd', { ...session, hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' }, env, root);
+  assert.deepEqual(ended.parsed, {});
+  // The gateway accepted the close, and its job finishes later: the close stays queued until a later run reads it.
+  await settled(env, () => gateway.state.closes.length >= 1, { drained: false });
+  assert.deepEqual(gateway.state.closes.map(close => close.thread_id), ['mh:claude:closing']);
+  const sent = requests();
+  const close = sent.at(-1);
+  assert.equal(decodeURIComponent(close.path), '/inference/memory/threads/mh:claude:closing/close');
+  assert.equal(close.method, 'POST');
+  assert.equal(close.body, undefined);
+  assert.match(close.headers['idempotency-key'], /^mh-close-[a-f\d]{64}$/);
+  assert.equal(close.authorization, 'Bearer fixture-access-1');
+  // Every turn was delivered before the close.
+  assert.ok(sent.slice(0, -1).every(request => request.path.endsWith('/memory')));
+  assert.deepEqual(gateway.state.turns.map(turn => turn.content), ['Prefer concise examples.', 'Noted.']);
+  const heldClose = (await queueNames(env)).filter(queued);
+  assert.equal(heldClose.length, 1);
+  const header = JSON.parse(await readFile(join(env.MEMORY_HOUSE_HOME, 'capture-queue', heldClose[0]), 'utf8'));
+  assert.deepEqual([header.kind, header.closeId, header.closeCount], ['close', 'fixture-close-1', 1]);
+  // The next session start reads the job's status, which the gateway reports as succeeded, and nothing is left queued.
+  await hook('claude', 'SessionStart', { session_id: 'next', hook_event_name: 'SessionStart' }, env, root);
+  await settled(env);
+  const read = gateway.state.requests.filter(request => request.method === 'GET' && request.path.includes('/close/'));
+  assert.equal(read.length, 1);
+  assert.equal(decodeURIComponent(read[0].path), '/inference/memory/threads/mh:claude:closing/close/fixture-close-1');
+  assert.equal(read[0].authorization, 'Bearer fixture-access-1');
+  assert.equal(gateway.state.closes.length, 1);
+  assert.equal((await queueNames(env)).filter(queued).length, 0);
+
+  // A gateway without the route answers 404: the close is dropped and not asked for again.
+  gateway.state.closeStatus = 404;
+  const absent = { session_id: 'no-route' };
+  await hook('claude', 'UserPromptSubmit', { ...absent, prompt: 'Another conversation.' }, env, root);
+  await hook('claude', 'SessionEnd', { ...absent, hook_event_name: 'SessionEnd' }, env, root);
+  await settled(env, () => gateway.state.turns.length >= 3);
+  await hook('claude', 'SessionStart', { session_id: 'later', hook_event_name: 'SessionStart' }, env, root);
+  await settled(env);
+  const closeRequests = gateway.state.requests.filter(request => request.path.endsWith('/close'));
+  assert.equal(closeRequests.length, 2);
+  assert.equal(gateway.state.closes.length, 1);
+  assert.equal((await queueNames(env)).filter(queued).length, 0);
+});
+
+test('a close whose job failed is asked for again, under a new key, by the next session start', async t => {
+  const gateway = await mockGateway(t);
+  const env = await isolatedEnvironment(t);
+  const root = await rootSnapshot(t, { deployment: fixtureDeployment(gateway.base) });
+  await signIn('claude', env, root);
+  // The first close job fails after the gateway accepted it; the next one succeeds.
+  gateway.state.closeOutcomes.push('episodes_pending', 'succeeded');
+  const session = { session_id: 'retry-close' };
+  await hook('claude', 'UserPromptSubmit', { ...session, prompt: 'Prefer concise examples.' }, env, root);
+  await hook('claude', 'SessionEnd', { ...session, hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' }, env, root);
+  await settled(env, () => gateway.state.closes.length >= 1, { drained: false });
+  assert.equal((await queueNames(env)).filter(queued).length, 1);
+  // Reading the first job finds it failed, so the conversation is closed again, and that close stays queued in turn.
+  await hook('claude', 'SessionStart', { session_id: 'next', hook_event_name: 'SessionStart' }, env, root);
+  await settled(env, () => gateway.state.closes.length >= 2, { drained: false });
+  const [first, second] = gateway.state.closes.map(close => close.key);
+  assert.match(first, /^mh-close-[a-f\d]{64}$/);
+  assert.equal(second, `${first}-1`);
+  assert.deepEqual(gateway.state.closes.map(close => close.thread_id), ['mh:claude:retry-close', 'mh:claude:retry-close']);
+  assert.equal((await queueNames(env)).filter(queued).length, 1);
+  await hook('claude', 'SessionStart', { session_id: 'after', hook_event_name: 'SessionStart' }, env, root);
+  await settled(env);
+  assert.equal(gateway.state.closes.length, 2);
+  assert.equal((await queueNames(env)).filter(queued).length, 0);
 });
 
 test('after one conversation fails, a prompt in another is captured at once by its own hook', async t => {
@@ -842,7 +966,7 @@ test('available Copilot CLI registers the native catalog and installs exactly on
   assert.match(listed.stdout, /memory-house-marketplace/);
   assert.equal((listed.stdout.match(/0\.16\.0/g) ?? []).length, 1, listed.stdout);
   const skills = await run('copilot', ['skill', 'list'], { env, cwd: env.HOME, timeout: 30_000 });
-  for (const name of ['mh-login', 'mh-logout', 'mh-status', 'mh-memory', 'mh-show', 'mh-telemetry', 'use-memory']) assert.match(skills.stdout, new RegExp(`\\b${name}\\b`));
+  for (const name of ['mh-login', 'mh-logout', 'mh-status', 'mh-memory', 'mh-show', 'mh-export', 'mh-telemetry', 'use-memory']) assert.match(skills.stdout, new RegExp(`\\b${name}\\b`));
   // Copilot ignores the Claude and Codex launcher fields and signs in to the remote server itself.
   const mcp = await run('copilot', ['mcp', 'get', 'memory-house'], { env, cwd: env.HOME, timeout: 30_000 });
   assert.match(mcp.stdout, /Type: http/);
@@ -851,7 +975,7 @@ test('available Copilot CLI registers the native catalog and installs exactly on
   assert.match(mcp.stdout, /Source: Plugin/);
 });
 
-test('available Codex registers the remote MCP server, seven named skills and four native hooks beside the legacy Copilot root', async t => {
+test('available Codex registers the remote MCP server, eight named skills and four native hooks beside the legacy Copilot root', async t => {
   const env = { ...await isolatedEnvironment(t), GIT_CONFIG_NOSYSTEM: '1' };
   await mkdir(env.CODEX_HOME, { recursive: true });
   const available = spawnSync('codex', ['plugin', '--help'], { env, cwd: env.HOME, stdio: 'ignore', timeout: 20_000 });
@@ -888,8 +1012,8 @@ test('available Codex registers the remote MCP server, seven named skills and fo
   const skills = await server.request('skills/list', { cwds: [env.HOME], forceReload: true });
   const ownSkills = skills.data.flatMap(entry => entry.skills.filter(skill => skill.pluginId === 'memory-house@memory-house-marketplace'));
   assert.deepEqual(ownSkills.map(skill => skill.name).sort(), [
-    'memory-house:mh-login', 'memory-house:mh-logout', 'memory-house:mh-memory', 'memory-house:mh-show', 'memory-house:mh-status',
-    'memory-house:mh-telemetry', 'memory-house:use-memory',
+    'memory-house:mh-export', 'memory-house:mh-login', 'memory-house:mh-logout', 'memory-house:mh-memory', 'memory-house:mh-show',
+    'memory-house:mh-status', 'memory-house:mh-telemetry', 'memory-house:use-memory',
   ]);
   assert.ok(ownSkills.every(skill => skill.enabled));
 });

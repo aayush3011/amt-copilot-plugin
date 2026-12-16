@@ -1,0 +1,19 @@
+<conversation_context>
+User: Please add a changelog entry for the 2.1 release.
+Assistant: I added the entry and I am running the unit tests now.
+</conversation_context>
+
+Independently verify whether this autopilot objective has been fully satisfied.
+
+<objective>
+Add a changelog entry for the 2.1 release and run the unit tests.
+</objective>
+
+<worker_summary>
+Added CHANGELOG.md section 2.1. The unit tests pass.
+</worker_summary>
+
+<recent_tool_evidence>
+$ npm test
+ok 42 - all tests passed
+</recent_tool_evidence>

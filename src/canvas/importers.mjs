@@ -41,14 +41,17 @@ const SOURCES = Object.freeze({
   claude: Object.freeze({ label: 'Claude Code', session: 'claude-code', memory: 'claude-code-memory' }),
 });
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
 const COPILOT_SESSION_EVENT = /"type"\s*:\s*"(?:session\.start|user\.message|assistant\.message)"/;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-/** A session event's own time as an RFC 3339 timestamp with a time zone, or undefined when it has none. */
+/**
+ * A session event's own time as an RFC 3339 timestamp with a time zone, or undefined when it has none. RFC 3339
+ * also allows a lower-case `t` and `z`; the time is sent in one normal form, UTC with milliseconds.
+ */
 function eventTime(value) {
   if (typeof value !== 'string' || !RFC3339.test(value)) return undefined;
-  const time = new Date(value);
+  const time = new Date(value.toUpperCase());
   return Number.isNaN(time.getTime()) ? undefined : time.toISOString();
 }
 

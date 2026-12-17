@@ -1,5 +1,5 @@
 import { createRequire as __mhCreateRequire } from 'node:module'; const require = __mhCreateRequire(import.meta.url);
-import{C as g,D as u,G as p,S as o,b as l,d as f}from"./shared-DUN5UGYP.mjs";import{realpathSync as w}from"node:fs";import{pathToFileURL as E}from"node:url";async function M(e,{env:r=process.env,pluginRoot:c,stdout:h=process.stdout,stderr:n=process.stderr,acquireToken:i,fetch:y,acceptedNoticeVersion:d}={}){let t,s;try{if(s=f({env:r,...c?{pluginRoot:c}:{}}),e==="headers"){let a={...s,authTimeoutMs:Math.min(s.authTimeoutMs,7e3)};t={Authorization:`Bearer ${await o({config:a,env:r,acquireToken:i}).getAccessToken("mcp")}`}}else e==="login"?(n.write(`<memory-house-telemetry>
+import{C as g,D as u,G as p,S as o,b as l,d as f}from"./shared-RRJ5DOUI.mjs";import{realpathSync as w}from"node:fs";import{pathToFileURL as E}from"node:url";async function M(e,{env:r=process.env,pluginRoot:c,stdout:h=process.stdout,stderr:n=process.stderr,acquireToken:i,fetch:y,acceptedNoticeVersion:d}={}){let t,s;try{if(s=f({env:r,...c?{pluginRoot:c}:{}}),e==="headers"){let a={...s,authTimeoutMs:Math.min(s.authTimeoutMs,7e3)};t={Authorization:`Bearer ${await o({config:a,env:r,acquireToken:i}).getAccessToken("mcp")}`}}else e==="login"?(n.write(`<memory-house-telemetry>
 ${g}
 ${u}
 </memory-house-telemetry>

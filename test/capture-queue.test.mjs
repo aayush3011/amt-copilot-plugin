@@ -1452,3 +1452,279 @@ test('a close waiting for its job goes with a sign-out, and is not read for anot
   assert.equal((await q.flush({ force: true })).closed, 0);
   assert.equal(q.statuses.length, 0);
 });
+
+const lostMarksOf = async q => (await readdir(queueDirectory(q.stateDir))).filter(name => /^lost-[a-f\d]{64}\.json$/.test(name)).sort();
+const DAY = 24 * 60 * 60 * 1000;
+
+// Queue `count` turns of one conversation in as few calls as the queue takes.
+async function fillQueue(q, threadId, count) {
+  for (let from = 0; from < count; from += QUEUE_LIMITS.batchItems) {
+    const turns = Array.from({ length: Math.min(QUEUE_LIMITS.batchItems, count - from) },
+      (_, index) => ({ role: 'user', content: `${threadId} turn ${from + index}` }));
+    await enqueueTurns({ stateDir: q.stateDir, gatewayBase, protection: sealing, account, threadId, turns });
+  }
+}
+
+test('a close is not sent for a conversation whose turn was evicted, even when queueing the close made the room', async t => {
+  const q = await setup(t);
+  await fillQueue(q, 'thread-a', QUEUE_LIMITS.maxEntries);
+  // The queue is full: queueing the end of the conversation evicts its oldest turn, and leaves a mark.
+  await q.close('thread-a');
+  assert.equal((await q.files()).length, QUEUE_LIMITS.maxEntries);
+  assert.equal((await lostMarksOf(q)).length, 1);
+  // A conversation that is marked keeps its mark while more of its turns make room, rather than rewriting it each time.
+  const [markName] = await lostMarksOf(q);
+  const markAt = async () => JSON.parse(await readFile(join(queueDirectory(q.stateDir), markName), 'utf8')).at;
+  const lostAt = await markAt();
+  await q.add('thread-a', 'user', 'After the close', { clock: () => lostAt + 1000 });
+  assert.equal(await markAt(), lostAt);
+  const logs = [];
+  const summary = await q.flush({ log: message => logs.push(message) });
+  assert.deepEqual([summary.sent, summary.closed, q.closes.length], [QUEUE_LIMITS.maxEntries - 1, 0, 0]);
+  assert.ok(logs.includes('capture:queue:close-dropped:dropped-turns'));
+  // The turns that remained went out in order, without the two that made room. The mark outlasts the close it suppressed.
+  const sent = q.requests.flatMap(request => request.items);
+  assert.deepEqual([sent[0], sent.at(-1)], ['user:thread-a turn 2', 'user:After the close']);
+  assert.deepEqual([await q.files(), await lostMarksOf(q)], [[], [markName]]);
+  // The conversation resumed and ended again: that end is dropped too, as long as the queue would have kept the lost turn.
+  await q.add('thread-a', 'user', 'After a resume');
+  await q.close('thread-a');
+  await q.flush();
+  assert.deepEqual(q.closes, []);
+  const later = () => lostAt + QUEUE_LIMITS.maxAgeMs + 60_000;
+  await q.add('thread-a', 'user', 'Much later', { clock: later });
+  await q.close('thread-a', { clock: later });
+  await q.flush({ clock: later });
+  assert.deepEqual(q.closes.map(close => close.thread), ['thread-a']);
+});
+
+test('a lost turn marks only its own conversation, and an eviction by another conversation\'s turn counts', async t => {
+  const q = await setup(t);
+  await fillQueue(q, 'thread-x', 150);
+  await fillQueue(q, 'thread-a', 49);
+  await q.close('thread-a');
+  assert.deepEqual(await lostMarksOf(q), []);
+  // The queue is full again, and the oldest turn that makes room is thread-x's.
+  await q.close('thread-x');
+  assert.deepEqual(await lostMarksOf(q), [`lost-${conversationKey(gatewayBase, 'thread-x')}.json`]);
+  await q.flush();
+  assert.deepEqual(q.closes.map(close => close.thread), ['thread-a']);
+  assert.deepEqual(await lostMarksOf(q), [`lost-${conversationKey(gatewayBase, 'thread-x')}.json`]);
+
+  // A turn of another conversation makes room for the one that is queued.
+  const other = await setup(t);
+  await fillQueue(other, 'thread-x', QUEUE_LIMITS.maxEntries);
+  await other.add('thread-a', 'user', 'A1');
+  await other.close('thread-a');
+  await other.close('thread-x');
+  await other.flush();
+  assert.deepEqual(other.closes.map(close => close.thread), ['thread-a']);
+});
+
+test('a turn the sender dropped in one run still keeps the conversation from being closed in the next', async t => {
+  const q = await setup(t);
+  await q.add('thread-a', 'user', 'BAD');
+  await q.add('thread-a', 'user', 'A2');
+  await q.close('thread-a');
+  let outage = true;
+  q.respondWith(async turn => {
+    if (turn.items.some(item => item.content === 'BAD')) throw problemOf(422);
+    if (outage) throw problemOf(503);
+    return {};
+  });
+  // The refused turn is dropped; the next one meets an outage, which stops the run before the close.
+  const first = await q.flush();
+  assert.deepEqual([first.dropped, first.error, q.closes.length], [1, 'server', 0]);
+  assert.equal((await lostMarksOf(q)).length, 1);
+  outage = false;
+  const logs = [];
+  const second = await q.flush({ force: true, log: message => logs.push(message) });
+  assert.deepEqual([second.sent, second.closed, q.closes.length], [1, 0, 0]);
+  assert.ok(logs.includes('capture:queue:close-dropped:dropped-turns'));
+  assert.equal((await q.files()).length, 0);
+  assert.equal((await lostMarksOf(q)).length, 1);
+});
+
+test('every close of a conversation that lost a turn is dropped, whether they come together or in later runs', async t => {
+  const q = await setup(t);
+  await q.add('thread-a', 'user', 'BAD');
+  await q.close('thread-a');
+  await q.close('thread-a');
+  q.respondWith(async () => { throw problemOf(422); });
+  const logs = [];
+  await q.flush({ log: message => logs.push(message) });
+  assert.deepEqual(q.closes, []);
+  assert.equal(logs.filter(message => message === 'capture:queue:close-dropped:dropped-turns').length, 2);
+  // Another end later, with no turn between, is dropped too.
+  await q.close('thread-a');
+  await q.flush({ force: true });
+  assert.deepEqual([q.closes, await q.files()], [[], []]);
+});
+
+test('a loss mark is refreshed by a later loss, so a conversation that keeps losing turns stays marked', async t => {
+  const q = await setup(t);
+  let now = Date.now();
+  const clock = () => now;
+  const loseTurn = async () => {
+    await q.add('thread-a', 'user', 'BAD', { clock });
+    await q.flush({ clock, force: true });
+  };
+  q.respondWith(async () => { throw problemOf(422); });
+  await loseTurn();
+  const [markName] = await lostMarksOf(q);
+  const markAt = async () => JSON.parse(await readFile(join(queueDirectory(q.stateDir), markName), 'utf8')).at;
+  const first = await markAt();
+  // A loss soon after leaves the mark as it was; one after the refresh interval rewrites it.
+  now += QUEUE_LIMITS.lostMarkRefreshMs / 2;
+  await loseTurn();
+  assert.equal(await markAt(), first);
+  now += QUEUE_LIMITS.lostMarkRefreshMs;
+  await loseTurn();
+  assert.equal(await markAt(), now);
+  // A loss 6.5 days on refreshes it again, so the mark still stands more than 7 days after the first loss.
+  now += 6.5 * DAY;
+  await loseTurn();
+  now += 0.8 * DAY;
+  await q.close('thread-a', { clock });
+  q.respondWith(async () => ({}));
+  await q.flush({ clock, force: true });
+  assert.deepEqual(q.closes, []);
+  assert.ok(now - first > QUEUE_LIMITS.maxAgeMs);
+  // Once the queue would no longer have kept the latest lost turn, the conversation can be closed.
+  now += QUEUE_LIMITS.maxAgeMs;
+  await q.add('thread-a', 'user', 'A fresh turn', { clock });
+  await q.close('thread-a', { clock });
+  await q.flush({ clock, force: true });
+  assert.deepEqual(q.closes.map(close => close.thread), ['thread-a']);
+});
+
+test('a turn the sender drops for any reason leaves a mark: failing for good, unreadable or superseded by a reset', async t => {
+  // Superseded by a memory reset.
+  const reset = await setup(t);
+  await reset.add('thread-a', 'user', 'A1');
+  reset.respondWith(async () => { throw finished(409, 'reset_superseded'); });
+  assert.equal((await reset.flush()).dropped, 1);
+  assert.equal((await lostMarksOf(reset)).length, 1);
+
+  // Failed under a second key, an hour after the first.
+  const failing = await setup(t);
+  let now = Date.now();
+  const clock = () => now;
+  await failing.add('thread-a', 'user', 'A1', { clock });
+  failing.respondWith(async () => { throw finished(503); });
+  await failing.flush({ clock });
+  assert.deepEqual(await lostMarksOf(failing), []);
+  now += 61 * 60 * 1000;
+  assert.equal((await failing.flush({ clock, force: true })).dropped, 1);
+  assert.equal((await lostMarksOf(failing)).length, 1);
+
+  // A turn that cannot be opened.
+  const unreadable = await setup(t);
+  await unreadable.add('thread-a', 'user', 'Unreadable.');
+  const tampered = { ...sealing, async unprotect(value) {
+    const text = await sealing.unprotect(value);
+    if (text.includes('Unreadable.')) throw new Error('tampered');
+    return text;
+  } };
+  assert.equal((await unreadable.flush({ protectionFor: () => tampered })).dropped, 1);
+  assert.equal((await lostMarksOf(unreadable)).length, 1);
+  // Each of these conversations is not closed.
+  for (const q of [reset, unreadable]) {
+    await q.close('thread-a');
+    await q.flush({ force: true });
+    assert.deepEqual(q.closes, []);
+  }
+});
+
+test('turns that expired in the queue keep their conversation from being closed, whether queueing or the sender found them', async t => {
+  const q = await setup(t);
+  let now = Date.now();
+  const clock = () => now;
+  await q.add('thread-a', 'user', 'Old turn', { clock });
+  await q.add('thread-b', 'user', 'Old turn of another conversation', { clock });
+  now += 8 * DAY;
+  // Queueing the end of one conversation discards the expired turns of both.
+  await q.close('thread-a', { clock });
+  assert.equal((await lostMarksOf(q)).length, 2);
+  await q.close('thread-b', { clock });
+  await q.flush({ clock });
+  assert.deepEqual([q.requests, q.closes], [[], []]);
+  assert.deepEqual(await q.files(), []);
+  assert.equal((await lostMarksOf(q)).length, 2);
+
+  // Found by the sender, before any end is queued.
+  const sender = await setup(t);
+  now = Date.now();
+  await sender.add('thread-a', 'user', 'Old turn', { clock });
+  now += 8 * DAY;
+  assert.equal((await sender.flush({ clock })).dropped, 1);
+  assert.equal((await lostMarksOf(sender)).length, 1);
+  await sender.close('thread-a', { clock });
+  await sender.flush({ clock });
+  assert.deepEqual(sender.closes, []);
+
+  // An expired end loses nothing but itself: the conversation's next end is sent.
+  const ends = await setup(t);
+  now = Date.now();
+  await ends.close('thread-a', { clock });
+  now += 8 * DAY;
+  await ends.add('thread-a', 'user', 'A fresh turn', { clock });
+  await ends.close('thread-a', { clock });
+  await ends.flush({ clock });
+  assert.deepEqual(ends.closes.map(close => close.thread), ['thread-a']);
+});
+
+test('a close that was asked for already is not dropped for a turn that is lost afterwards', async t => {
+  const q = await setup(t);
+  acceptCloses(q);
+  q.respondToStatus(running);
+  await q.close('thread-a');
+  await q.flush();
+  assert.equal((await headersOf(q)).length, 1);
+  await q.add('thread-a', 'user', 'BAD');
+  q.respondWith(async () => { throw problemOf(422); });
+  await q.flush({ force: true });
+  assert.equal((await lostMarksOf(q)).length, 1);
+  // The close the gateway accepted finishes as it would have, and the mark waits for the conversation's next end.
+  q.respondToStatus(succeeded);
+  await q.flush({ force: true });
+  assert.deepEqual(await q.files(), []);
+  assert.equal(q.closes.length, 1);
+  assert.equal((await lostMarksOf(q)).length, 1);
+});
+
+test('loss marks hold no content, go with a sign-out, and stay bounded: expired, damaged and the oldest give way', async t => {
+  const q = await setup(t);
+  await q.add('mh:claude:SECRET_SESSION_ID', 'user', 'BAD');
+  q.respondWith(async () => { throw problemOf(422); });
+  await q.flush();
+  const [name] = await lostMarksOf(q);
+  assert.equal(name, `lost-${conversationKey(gatewayBase, 'mh:claude:SECRET_SESSION_ID')}.json`);
+  const path = join(queueDirectory(q.stateDir), name);
+  const raw = await readFile(path, 'utf8');
+  assert.deepEqual(Object.keys(JSON.parse(raw)).sort(), ['at', 'version']);
+  assert.doesNotMatch(`${name}${raw}`, /SECRET_SESSION_ID|BAD/);
+  if (process.platform !== 'win32') assert.equal((await lstat(path)).mode & 0o777, 0o600);
+  await clearCaptureQueue(q.stateDir);
+  assert.deepEqual(await lostMarksOf(q), []);
+
+  // More marks than the bound, one too old to matter and one damaged; the next loss tidies them.
+  const bounded = await setup(t);
+  const now = Date.now();
+  await bounded.add('thread-new', 'user', 'BAD');
+  const directory = queueDirectory(bounded.stateDir);
+  const markName = label => `lost-${createHash('sha256').update(label).digest('hex')}.json`;
+  for (let index = 0; index < QUEUE_LIMITS.lostMarks - 1; index++) {
+    await writeFile(join(directory, markName(`recent-${index}`)), JSON.stringify({ version: 1, at: now - 1000 - index }));
+  }
+  await writeFile(join(directory, markName('expired')), JSON.stringify({ version: 1, at: now - 8 * DAY }));
+  await writeFile(join(directory, markName('damaged')), 'not json');
+  await writeFile(join(directory, markName('older')), JSON.stringify({ version: 1, at: now - 5 * DAY }));
+  bounded.respondWith(async () => { throw problemOf(422); });
+  await bounded.flush();
+  const kept = await lostMarksOf(bounded);
+  assert.equal(kept.length, QUEUE_LIMITS.lostMarks);
+  assert.ok(kept.includes(`lost-${conversationKey(gatewayBase, 'thread-new')}.json`));
+  for (const gone of ['expired', 'damaged', 'older']) assert.ok(!kept.includes(markName(gone)), gone);
+  assert.ok(kept.includes(markName(`recent-${QUEUE_LIMITS.lostMarks - 2}`)));
+});

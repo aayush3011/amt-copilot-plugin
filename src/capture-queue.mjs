@@ -9,9 +9,12 @@
 // A prompt that capture drops as host text leaves a content-free mark (skip-reply-<thread>.json), so the
 // reply to it is dropped too.
 // A conversation's end (session end) is queued behind its turns as a close entry. The sender closes the
-// conversation only once every turn before it was delivered, and not at all if one was dropped. The gateway
-// finishes a close in a job that can fail, so an accepted close stays queued, naming its request, until a later
-// run reads the job's result; a close that failed is asked for again under a new key.
+// conversation only once every turn before it was delivered, and not at all if one was lost. A turn that is
+// lost undelivered (made room for newer turns, expired, or dropped by the sender) leaves a content-free mark
+// (lost-<thread>.json) that outlives the sender run and the turn, so every close of that conversation is
+// dropped for as long as the queue keeps turns, and the conversation ends by its idle gap.
+// The gateway finishes a close in a job that can fail, so an accepted close stays queued, naming its request,
+// until a later run reads the job's result; a close that failed is asked for again under a new key.
 // Each turn is bound to the signed-in account (see client.captureIdentity) and sent only for it.
 // Turn text is encrypted with the same OS-protected device key as the sign-in cache, and files
 // use the state directory's owned-directory, no-follow and atomic-write protections.
@@ -48,12 +51,18 @@ export const QUEUE_LIMITS = Object.freeze({
   // A reply mark ends at the conversation's next prompt; this only bounds one whose reply never came.
   replyMarkMs: 60 * 60 * 1000,
   replyMarks: 64,
+  // A loss mark lasts as long as the queue keeps a turn (maxAgeMs) from the latest loss, and is rewritten by a loss
+  // once it is this old. lostMarks bounds how many conversations keep one.
+  lostMarkRefreshMs: 60 * 60 * 1000,
+  lostMarks: 256,
 });
 
 const DIRECTORY = 'capture-queue';
 const MANIFEST = /^sending-([a-f\d]{64})\.json$/;
 // A conversation's mark that the reply to its latest prompt is not captured, because the prompt was host text.
 const REPLY_MARK = /^skip-reply-([a-f\d]{64})\.json$/;
+// A conversation's mark that one of its turns was lost without being delivered, so its end is not sent.
+const LOST_MARK = /^lost-([a-f\d]{64})\.json$/;
 const KEY = /^mh-capture-[a-f\d]{64}$/;
 // The kind and role of a queue entry that ends a conversation instead of carrying a turn.
 const CLOSE = 'close';
@@ -263,8 +272,9 @@ async function readManifests(directory) {
 /**
  * Seal and queue turns, such as the parts of one long message, as consecutive entries. The lock is
  * held only for local bookkeeping and the writes, never while encrypting or sending. When the queue
- * is full the oldest turns make room, except the batch being sent. `confirm` re-checks the
- * account binding just before the writes, so nothing is written after a logout or account switch.
+ * is full the oldest turns make room, except the batch being sent; their conversations are marked as having
+ * lost a turn, so that their ends are not sent. `confirm` re-checks the account binding just before the
+ * writes, so nothing is written after a logout or account switch.
  */
 export async function enqueueTurns({
   stateDir, gatewayBase, protection, account, threadId, turns, clock = Date.now, confirm,
@@ -315,26 +325,26 @@ async function enqueueEntries({ stateDir, gatewayBase, protection, account, thre
     const sending = new Set([...(await readManifests(directory)).values()].flatMap(manifest => manifest.files));
     const entries = await listEntries(directory);
     const kept = [];
-    let evicted = 0;
+    // The entries that go: expired ones, and the oldest that make room. The turns among them are lost undelivered.
+    const doomed = [];
     for (const entry of entries) {
       if (sending.has(entry.name)) continue;
-      if (expired(entry.seq, now)) {
-        await discard(entry.path);
-        evicted++;
-      } else {
-        kept.push(entry);
-      }
+      if (expired(entry.seq, now)) doomed.push(entry);
+      else kept.push(entry);
     }
     const remaining = [...kept, ...entries.filter(entry => sending.has(entry.name))];
     let count = remaining.length;
     let total = remaining.reduce((sum, entry) => sum + entry.stat.size, 0);
     while (kept.length && (count + records.length > QUEUE_LIMITS.maxEntries || total + bytes > QUEUE_LIMITS.maxBytes)) {
       const oldest = kept.shift();
-      await discard(oldest.path);
+      doomed.push(oldest);
       count--;
       total -= oldest.stat.size;
-      evicted++;
     }
+    // Their conversations are marked first, so that a crash in between cannot forget the loss.
+    await markLost(directory, await turnThreads(doomed), clock);
+    for (const entry of doomed) await discard(entry.path);
+    const evicted = doomed.length;
     const first = Math.max((entries.at(-1)?.seq ?? 0) + 1, Math.floor(now));
     const written = [];
     try {
@@ -362,8 +372,8 @@ const replyMarkPath = (directory, thread) => join(directory, `skip-reply-${threa
 const validReplyMark = (mark, now) => isObject(mark) && mark.version === 1 && Number.isFinite(mark.at)
   && Math.abs(now - mark.at) <= QUEUE_LIMITS.replyMarkMs;
 
-/** A reply mark's contents: undefined when the file is missing, null when it is damaged. */
-async function readReplyMark(path) {
+/** A mark's contents: undefined when the file is missing, null when it is damaged. */
+async function readMark(path) {
   let raw;
   try {
     raw = await readState(path, 1024);
@@ -399,7 +409,7 @@ export async function markSkippedReply({ clock = Date.now, ...conversation }) {
   for (const name of await readdir(directory)) {
     if (!REPLY_MARK.test(name) || name === `skip-reply-${thread}.json`) continue;
     const path = join(directory, name);
-    const mark = await readReplyMark(path);
+    const mark = await readMark(path);
     if (mark === undefined) continue;
     if (validReplyMark(mark, now)) marks.push({ path, at: mark.at });
     else await discard(path);
@@ -415,7 +425,7 @@ export async function takeSkippedReply({ clock = Date.now, ...conversation }) {
   const directory = await existingDirectory(conversation.stateDir);
   if (!directory) return false;
   const path = replyMarkPath(directory, thread);
-  const mark = await readReplyMark(path);
+  const mark = await readMark(path);
   if (mark === undefined) return false;
   await discard(path);
   return validReplyMark(mark, clock());
@@ -426,6 +436,59 @@ export async function clearSkippedReply(conversation) {
   const thread = conversationOf(conversation);
   const directory = await existingDirectory(conversation.stateDir);
   if (directory) await discard(replyMarkPath(directory, thread));
+}
+
+const lostMarkPath = (directory, thread) => join(directory, `lost-${thread}.json`);
+const validLostMark = (mark, now) => isObject(mark) && mark.version === 1 && Number.isFinite(mark.at)
+  && Math.abs(now - mark.at) <= QUEUE_LIMITS.maxAgeMs;
+
+/** The conversations that have a turn among these entries. A close entry loses only the end it asks for. */
+async function turnThreads(entries) {
+  const threads = new Set();
+  for (const entry of entries) {
+    const header = await readHeader(entry.path).catch(() => null);
+    if (header && header.kind !== CLOSE) threads.add(header.thread);
+  }
+  return threads;
+}
+
+/**
+ * Remember that these conversations lost a turn without delivering it: it made room for newer turns, expired
+ * or was dropped by the sender. A mark holds no content and outlives the sender run and the turn, so none of a
+ * conversation's ends is sent as if its history were whole; they are dropped, and the conversation ends by its
+ * idle gap. A mark lasts as long as the queue keeps turns (`maxAgeMs`) from the latest loss: one that is
+ * more than `lostMarkRefreshMs` old is rewritten by the next, and a fresher one is left alone, so a queue that
+ * stays full does not rewrite it with every turn. Marks past their age, and the oldest beyond the bound, are removed.
+ */
+async function markLost(directory, threads, clock) {
+  if (!threads.size) return;
+  const now = clock();
+  let written = false;
+  for (const thread of threads) {
+    const path = lostMarkPath(directory, thread);
+    const current = await readMark(path);
+    if (current !== undefined && validLostMark(current, now) && now - current.at < QUEUE_LIMITS.lostMarkRefreshMs) continue;
+    await atomicJson(path, { version: 1, at: now });
+    written = true;
+  }
+  if (!written) return;
+  const marks = [];
+  for (const name of await readdir(directory)) {
+    if (!LOST_MARK.test(name)) continue;
+    const path = join(directory, name);
+    const mark = await readMark(path);
+    if (mark === undefined) continue;
+    if (validLostMark(mark, now)) marks.push({ path, at: mark.at });
+    else await discard(path);
+  }
+  marks.sort((a, b) => a.at - b.at);
+  for (const { path } of marks.slice(0, Math.max(0, marks.length - QUEUE_LIMITS.lostMarks))) await discard(path);
+}
+
+/** Whether the conversation lost a turn without delivering it (see markLost). */
+async function lostTurn(directory, thread, clock) {
+  const mark = await readMark(lostMarkPath(directory, thread));
+  return mark !== undefined && validLostMark(mark, clock());
 }
 
 async function entryNames(directory) {
@@ -454,7 +517,7 @@ export async function clearCaptureQueue(stateDir) {
       if (MANIFEST.test(name)) await discard(join(directory, name));
     }
     for (const name of await readdir(directory)) {
-      if (ENTRY.test(name) || STAGING.test(name) || REPLY_MARK.test(name) || name === 'status.json' || name === FORCE_REQUEST) await discard(join(directory, name));
+      if (ENTRY.test(name) || STAGING.test(name) || REPLY_MARK.test(name) || LOST_MARK.test(name) || name === 'status.json' || name === FORCE_REQUEST) await discard(join(directory, name));
     }
   } finally {
     await lock.release();
@@ -693,6 +756,8 @@ async function recordFailure(directory, thread, key, batch, stored, clock) {
       // A clock set back restarts the period rather than prolonging it.
       const firstFailedAt = Math.min(entry.header.firstFailedAt ?? now, now);
       if (failedRequests >= QUEUE_LIMITS.failedTurnKeys && now - firstFailedAt >= QUEUE_LIMITS.failedTurnMs) {
+        // Marked first, so that a crash before the turn goes cannot forget the loss.
+        await markLost(directory, new Set([thread]), clock);
         await discard(entry.path);
         dropped.push(entry);
       } else {
@@ -862,8 +927,6 @@ async function advanceClose(context, entry) {
 async function sendThread(queue, context) {
   const { directory, lease, clock, log, summary, manifests } = context;
   const thread = queue[0].header.thread;
-  // Whether a turn of this conversation was dropped undelivered, which leaves it to end by its idle gap.
-  let lost = false;
   // Whether a close that the gateway accepted was left in the queue, for a later run to read its result.
   let parked = false;
   const remove = entry => {
@@ -872,10 +935,11 @@ async function sendThread(queue, context) {
   };
   const dropped = (count, reason) => {
     summary.dropped += count;
-    lost ||= count > 0;
     for (let index = 0; index < count; index++) log(`capture:queue:dropped:${reason}`);
   };
   const settle = async (batch, outcome) => {
+    // A turn that is dropped leaves a mark first, so that the conversation's end is not sent as if it were whole.
+    if (outcome !== 'sent') await markLost(directory, new Set([thread]), clock);
     await acknowledge(directory, thread, batch);
     batch.forEach(remove);
     if (outcome === 'sent') summary.sent += batch.length;
@@ -893,7 +957,8 @@ async function sendThread(queue, context) {
   };
   while (queue.length) {
     // The end of the conversation comes after its turns: when it heads the queue, every turn before it
-    // was delivered or dropped. It is sent only if none was dropped, and never retried once refused.
+    // was delivered or dropped. It is sent only if none was lost, in this run or an earlier one, and never
+    // retried once refused.
     if (queue[0].header.kind === CLOSE) {
       const entry = queue[0];
       const finish = async reason => {
@@ -901,8 +966,9 @@ async function sendThread(queue, context) {
         remove(entry);
         if (reason) log(`capture:queue:close-dropped:${reason}`);
       };
-      // A close that was asked for already stays, whatever became of the conversation's later turns.
-      if (lost && !entry.header.closeCount) {
+      // A close that was asked for already stays, whatever became of the conversation's later turns. Any other
+      // is dropped for a lost turn, however many follow one another, and for as long as the mark lasts.
+      if (!entry.header.closeCount && await lostTurn(directory, thread, clock)) {
         await finish('dropped-turns');
         continue;
       }
@@ -969,6 +1035,7 @@ async function sendThread(queue, context) {
     }
     if (unreadable) {
       if (recorded) await discard(manifestPath(directory, thread));
+      await markLost(directory, new Set([thread]), clock);
       await discard(unreadable.path);
       remove(unreadable);
       dropped(1, 'unreadable');
@@ -1080,11 +1147,22 @@ async function sendQueued(context) {
   const threads = new Map();
   const now = clock();
   let discarded = 0;
+  // Conversations marked in this pass, whose turns expired.
+  const expiredThreads = new Set();
   for (const entry of entries) {
     const present = await inspect(entry.path);
     if (!present) continue;
-    entry.header = expired(entry.seq, now) ? null : await readHeader(entry.path);
-    if (entry.header === undefined) continue;
+    const header = await readHeader(entry.path);
+    if (header === undefined) continue;
+    const stale = expired(entry.seq, now);
+    // An expired turn of this account was lost undelivered: its conversation is marked, as when the queue is
+    // full, so that its end is not sent. The mark comes before the turn goes.
+    if (stale && header && header.kind !== CLOSE && header.gateway === gateway && header.account === identity.binding
+      && identity.accountBound && !expiredThreads.has(header.thread)) {
+      expiredThreads.add(header.thread);
+      await markLost(directory, new Set([header.thread]), clock);
+    }
+    entry.header = stale ? null : header;
     if (entry.header && entry.header.gateway !== gateway) continue; // Another deployment's turn.
     if (!entry.header || entry.header.account !== identity.binding || !identity.accountBound) {
       // Expired, damaged, queued for another account or before a sign-out, or for an unverified account.

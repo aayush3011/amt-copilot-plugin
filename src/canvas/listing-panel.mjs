@@ -3,7 +3,8 @@
 // $, HEADERS, render, rowFor, showError, errorText and esc.
 //
 // The server shapes every page on its own. Show more asks for the page after the last one, sending the scopes
-// already shown so that their rows stay in the tree, and mergeCanvasPages adds that page to the list. A
+// already shown so that their rows stay in the tree, and how the last page was searched, so that the listing
+// goes on as it began. mergeCanvasPages adds that page to the list. A
 // reload (Refresh, new filters, an import) starts again from the first page and supersedes any request still
 // running, so a slow response for old filters is never shown.
 export const LISTING_SCRIPT = `
@@ -59,6 +60,8 @@ export const LISTING_SCRIPT = `
     if (state.filters.includeSuperseded) params.set('include_superseded', 'true');
     if (more) {
       params.set('cursor', state.data.next_cursor);
+      // The page after this one is searched as this one was: by the gateway, or here on the memories loaded.
+      if (state.filters.search) params.set('search_mode', state.data.server_search ? 'gateway' : 'local');
       for (const row of state.data.rows) params.append('known_scope', row.scope);
     }
     return params;

@@ -188,6 +188,40 @@ test('a gateway from before content_contains is listed without it and searched h
   assert.deepEqual(listings().at(-1).query, [['page_size', '50'], ['content_contains', 'emulator']]);
 });
 
+test('a listing that began without the gateway\'s search goes on without it, and one that began with it cannot go on without it', async t => {
+  const gateway = await pagedGateway(t);
+  gateway.state.contentSearch = false;
+  const { gateway: client } = await signedIn(t, gateway);
+  const listings = () => gateway.state.requests.filter(entry => entry.path === '/inference/memory/memories');
+  let time = Date.parse('2026-12-09T00:00:00Z');
+  const now = () => time;
+
+  const first = await loadCanvasData(client, { search: 'note' }, { now });
+  assert.deepEqual([first.server_search, first.has_more], [false, true]);
+  // The gateway is updated, and the wait before it is asked again has passed, before the next page is asked for.
+  gateway.state.contentSearch = true;
+  time += 11 * 60 * 1000;
+  const next = await loadCanvasData(client, { search: 'note' }, { now, cursor: first.next_cursor, searchMode: 'local' });
+  assert.deepEqual([next.server_search, next.total], [false, 50]);
+  assert.deepEqual(listings().at(-1).query, [['page_size', '50'], ['cursor', first.next_cursor]]);
+
+  // A listing that starts over asks the gateway again, and its cursor goes on with the gateway's own search.
+  const again = await loadCanvasData(client, { search: 'note' }, { now });
+  assert.equal(again.server_search, true);
+  const onward = await loadCanvasData(client, { search: 'note' }, { now, cursor: again.next_cursor, searchMode: 'gateway' });
+  assert.equal(onward.server_search, true);
+  assert.deepEqual(listings().at(-1).query, [['page_size', '50'], ['content_contains', 'note'], ['cursor', again.next_cursor]]);
+
+  // The gateway refuses the filter again while a listing that began with it is open: that listing cannot go on, and
+  // says so, rather than listing the rest without the filter under a cursor that belongs to the search.
+  gateway.state.contentSearch = false;
+  await assert.rejects(loadCanvasData(client, { search: 'note' }, { now, cursor: again.next_cursor, searchMode: 'gateway' }), { code: 'LISTING_CHANGED' });
+  // A new listing then goes without the filter at once, until the wait is over.
+  gateway.state.requests.length = 0;
+  assert.equal((await loadCanvasData(client, { search: 'note' }, { now })).server_search, false);
+  assert.deepEqual(listings().map(entry => entry.query), [[['page_size', '50']]]);
+});
+
 test('only a refusal of content_contains by name makes the canvas search without the gateway', async t => {
   const gateway = await pagedGateway(t);
   const { gateway: client } = await signedIn(t, gateway);
@@ -401,6 +435,45 @@ test('canvas server returns one page per request and continues it from a cursor 
   const stale = await api('/api/memory?cursor=not-a-cursor');
   assert.equal(stale.status, 502);
   assert.doesNotMatch(stale.text, /invalid_cursor/);
+});
+
+test('canvas server continues a search as the page before it was searched, and says when that cannot be', async t => {
+  const open = async gateway => {
+    const { client } = await signedIn(t, gateway);
+    const server = await startCanvasServer({ gateway: { client }, roots: { copilot: tmpdir(), claude: tmpdir() } });
+    t.after(() => server.close());
+    return path => raw(server.url, { path, headers: { Host: new URL(server.url).host, 'x-mh-canvas-token': server.token } });
+  };
+  const listingsOf = gateway => gateway.state.requests.filter(entry => entry.path === '/inference/memory/memories');
+
+  // The gateway has no search yet: the first page is listed without it and carries that listing's cursor. The
+  // gateway gets the filter before Show more, and the next page still goes on without it.
+  const old = await pagedGateway(t);
+  old.state.contentSearch = false;
+  const apiOld = await open(old);
+  const first = (await apiOld('/api/memory?search=note')).json();
+  assert.deepEqual([first.server_search, first.has_more], [false, true]);
+  old.state.contentSearch = true;
+  const next = (await apiOld(`/api/memory?search=note&cursor=${first.next_cursor}&search_mode=local`)).json();
+  assert.deepEqual([next.server_search, next.total], [false, 50]);
+  assert.deepEqual(listingsOf(old).at(-1).query, [['page_size', '50'], ['cursor', first.next_cursor]]);
+
+  // A search the gateway took goes on with it, and a mode the server does not know is taken for none.
+  const current = await pagedGateway(t);
+  const apiCurrent = await open(current);
+  const started = (await apiCurrent('/api/memory?search=note')).json();
+  assert.equal(started.server_search, true);
+  for (const mode of ['gateway', 'bogus']) {
+    const onward = (await apiCurrent(`/api/memory?search=note&cursor=${started.next_cursor}&search_mode=${mode}`)).json();
+    assert.equal(onward.server_search, true, mode);
+    assert.deepEqual(listingsOf(current).at(-1).query, [['page_size', '50'], ['content_contains', 'note'], ['cursor', started.next_cursor]]);
+  }
+  // The filter goes away mid-listing: a clear message, not a page from the wrong listing.
+  current.state.contentSearch = false;
+  const changed = await apiCurrent(`/api/memory?search=note&cursor=${started.next_cursor}&search_mode=gateway`);
+  assert.equal(changed.status, 502);
+  assert.equal(changed.json().error, 'LISTING_CHANGED');
+  assert.match(changed.json().message, /Select Refresh/);
 });
 
 test('canvas server reports a missing sign-in as 401 without leaking gateway text', async t => {
@@ -624,6 +697,42 @@ test('imported turns carry the time of the session event they came from, and non
   assert.equal(gateway.state.insertions.length, sent);
   const items = gateway.state.insertions.flatMap(({ body }) => body.items);
   assert.ok(items.every(item => item.occurred_at === undefined || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(item.occurred_at)));
+});
+
+test('event times written in any RFC 3339 form are sent in one normal form, and a time that is not RFC 3339 sends none', async t => {
+  const gateway = await mockGateway(t);
+  const { gateway: client } = await signedIn(t, gateway);
+  const home = await mkdtemp(join(tmpdir(), 'memory-house-times-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const roots = { copilot: join(home, 'copilot'), claude: join(home, 'claude') };
+  const id = 'ffffffff-0000-4000-8000-000000000009';
+  await mkdir(join(roots.copilot, id), { recursive: true });
+  const event = (type, timestamp, interactionId, content, extra = {}) => ({ type, timestamp, data: { interactionId, content, ...extra } });
+  await writeFile(join(roots.copilot, id, 'events.jsonl'), `${[
+    { type: 'session.start', timestamp: '2026-10-05T10:00:00.000Z', data: { startTime: '2026-10-05T10:00:00Z' } },
+    // A lower-case t and z are RFC 3339 too, alone or with an offset or a fraction.
+    event('user.message', '2026-10-05t10:01:00z', 'q1', 'Lower-case t and z.'),
+    event('assistant.message', '2026-10-05T10:01:30.500z', 'q1', 'Answer one.', { phase: 'final_answer' }),
+    event('user.message', '2026-10-05t12:03:00.25+02:00', 'q2', 'Lower-case t with an offset.'),
+    event('assistant.message', '2026-10-05T10:04:00-00:00', 'q2', 'Answer two.', { phase: 'final_answer' }),
+    event('user.message', '2026-10-05T10:05:00.123456Z', 'q3', 'A longer fraction.'),
+    // Not RFC 3339: a space for the separator, no time zone, a time that does not exist.
+    event('assistant.message', '2026-10-05 10:05:30Z', 'q3', 'Answer three.', { phase: 'final_answer' }),
+    event('user.message', '2026-10-05T10:06:00', 'q4', 'No time zone.'),
+    event('assistant.message', '2026-13-45T10:06:30Z', 'q4', 'Answer four.', { phase: 'final_answer' }),
+  ].map(value => JSON.stringify(value)).join('\n')}\n`);
+
+  await importSessions({ gateway: client, source: 'copilot', ids: [id], roots });
+  assert.deepEqual(gateway.state.insertions.at(-1).body.items.map(({ content, occurred_at }) => [content, occurred_at]), [
+    ['Lower-case t and z.', '2026-10-05T10:01:00.000Z'],
+    ['Answer one.', '2026-10-05T10:01:30.500Z'],
+    ['Lower-case t with an offset.', '2026-10-05T10:03:00.250Z'],
+    ['Answer two.', '2026-10-05T10:04:00.000Z'],
+    ['A longer fraction.', '2026-10-05T10:05:00.123Z'],
+    ['Answer three.', undefined],
+    ['No time zone.', undefined],
+    ['Answer four.', undefined],
+  ]);
 });
 
 // A Copilot session of long questions and short answers: 2 turns per pair, enough pairs to need several batches.

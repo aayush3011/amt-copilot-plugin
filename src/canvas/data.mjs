@@ -1,7 +1,7 @@
 // Memory House canvas data: the caller's memories from GET /memories, labelled and grouped by the
 // Learning Spaces they can read. GET /whoami lists those Spaces (read_spaces) and GET /v1/spaces/{id}
 // names each one. All calls use the plugin's cached Entra authentication; nothing here stores credentials.
-import { createClient, LISTING_MEMORY_TYPES, sendRequest } from '../client.mjs';
+import { createClient, LISTING_MEMORY_TYPES, MemoryHouseError, sendRequest } from '../client.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value, max = 4096) => (typeof value === 'string' && value.length <= max ? value : null);
@@ -78,17 +78,29 @@ async function loadSpaces(gateway, who) {
  * memory and pages like the rest. A gateway that predates that filter refuses it by name: the page is listed
  * without it, the canvas searches the memories it has loaded, as it did, and the gateway is asked again after
  * a while, in case it was updated.
+ *
+ * A cursor belongs to the listing that made it, with the search or without. So the pages that follow one
+ * (`mode`: `gateway` or `local`, as the panel got it with that page) are listed the same way, whatever the
+ * gateway can do by now; only a listing that starts over asks the gateway afresh. If the gateway no longer
+ * takes the filter part-way through a listing it began with the filter, the listing cannot continue.
  */
-async function listPage(gateway, filters, cursor, now) {
+async function listPage(gateway, filters, cursor, now, mode) {
   const { client } = gateway;
   const base = { memory_types: filters.memoryTypes, include_superseded: filters.includeSuperseded, ...(cursor ? { cursor } : {}) };
-  const refused = contentSearchRefused.get(client);
-  if (filters.search && (refused === undefined || now() - refused >= CONTENT_SEARCH_RETRY_MS)) {
-    try {
-      return { page: await client.getMemories({ ...base, content_contains: filters.search }), searched: true };
-    } catch (error) {
-      if (error?.status !== 422 || !error.extraForbidden?.includes('content_contains')) throw error;
-      contentSearchRefused.set(client, now());
+  if (filters.search) {
+    const continuing = Boolean(cursor) && (mode === 'gateway' || mode === 'local');
+    const refused = contentSearchRefused.get(client);
+    const ask = continuing ? mode === 'gateway' : refused === undefined || now() - refused >= CONTENT_SEARCH_RETRY_MS;
+    if (ask) {
+      try {
+        return { page: await client.getMemories({ ...base, content_contains: filters.search }), searched: true };
+      } catch (error) {
+        if (error?.status !== 422 || !error.extraForbidden?.includes('content_contains')) throw error;
+        contentSearchRefused.set(client, now());
+        if (continuing) {
+          throw new MemoryHouseError('LISTING_CHANGED', 'The gateway no longer searches memories, so the list cannot continue. Select Refresh to start again.');
+        }
+      }
     }
   }
   return { page: await client.getMemories(base), searched: false };
@@ -98,13 +110,14 @@ async function listPage(gateway, filters, cursor, now) {
  * Load one page of the canvas: the newest memories (or, with `cursor`, the page after an earlier one), shaped
  * for display. A listing failure (including "not signed in") rejects; a failed identity or Space read only
  * adds a warning so memories still render. `knownScopes` are the scopes the panel already shows, which keep
- * their rows in the tree when the new page holds none of their memories.
+ * their rows in the tree when the new page holds none of their memories. `searchMode` says how the page
+ * before `cursor` was searched (see listPage).
  */
-export async function loadCanvasData(gateway, filters = {}, { cursor, knownScopes = [], now = Date.now } = {}) {
+export async function loadCanvasData(gateway, filters = {}, { cursor, knownScopes = [], now = Date.now, searchMode } = {}) {
   const selected = normalizeFilters(filters);
   const identity = gateway.json('/whoami', { operation: 'identity' }).then(response => validWho(response.data));
   const [listing, who, named] = await Promise.allSettled([
-    listPage(gateway, selected, cursor, now),
+    listPage(gateway, selected, cursor, now, searchMode),
     identity,
     identity.then(caller => (caller ? loadSpaces(gateway, caller) : null)),
   ]);

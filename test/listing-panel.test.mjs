@@ -55,6 +55,39 @@ test('merging a page adds its memories newest first, drops repeats, recounts row
   assert.deepEqual(plain(api.mergeCanvasPages(null, SECOND)).rows.map(item => item.count), [2, 0, 1]);
 });
 
+test('Show more tells the server how the last page was searched, so that the listing goes on as it began', async () => {
+  for (const [serverSearch, mode] of [[true, 'gateway'], [false, 'local']]) {
+    const { api, state, log } = listing({ respond: url => ok(url.searchParams.has('cursor') ? SECOND : { ...FIRST, server_search: serverSearch }) });
+    state.filters = { search: 'note', memoryTypes: [], includeSuperseded: false };
+    await api.load();
+    assert.equal(new URL(log.requests[0].url, 'http://canvas.invalid').searchParams.has('search_mode'), false);
+    await api.load({ more: true });
+    assert.equal(new URL(log.requests[1].url, 'http://canvas.invalid').searchParams.get('search_mode'), mode);
+  }
+  // With no search there is nothing to say.
+  const { api, state, log } = listing({ respond: url => ok(url.searchParams.has('cursor') ? SECOND : FIRST) });
+  await api.load();
+  await api.load({ more: true });
+  assert.equal(new URL(log.requests[1].url, 'http://canvas.invalid').searchParams.has('search_mode'), false);
+});
+
+test('a third page is asked for as the merged list was searched, with the latest cursor and every scope shown', async () => {
+  for (const [serverSearch, mode] of [[true, 'gateway'], [false, 'local']]) {
+    const pages = { 'cursor-1': { ...SECOND, has_more: true, next_cursor: 'cursor-2', server_search: serverSearch },
+      'cursor-2': { ...SECOND, server_search: serverSearch } };
+    const { api, state, log } = listing({
+      respond: url => ok(url.searchParams.has('cursor') ? pages[url.searchParams.get('cursor')] : { ...FIRST, server_search: serverSearch }),
+    });
+    state.filters = { search: 'note', memoryTypes: [], includeSuperseded: false };
+    await api.load();
+    await api.load({ more: true });
+    await api.load({ more: true });
+    const third = new URL(log.requests[2].url, 'http://canvas.invalid').searchParams;
+    assert.deepEqual([third.get('cursor'), third.get('search_mode'), state.pages], ['cursor-2', mode, 3]);
+    assert.deepEqual(third.getAll('known_scope'), ['user:me', 'node:a', 'node:b']);
+  }
+});
+
 test('the first load shows page one, and Show more sends the cursor and the scopes shown, then merges', async () => {
   const pages = new Map([['/api/memory', FIRST], ['/api/memory?cursor', SECOND]]);
   const { api, state, log, $ } = listing({ respond: url => ok(url.searchParams.has('cursor') ? pages.get('/api/memory?cursor') : pages.get('/api/memory')) });

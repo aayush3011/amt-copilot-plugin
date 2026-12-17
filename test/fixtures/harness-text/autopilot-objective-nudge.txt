@@ -1,0 +1,8 @@
+Active autopilot objective:
+
+Add a changelog entry for the 2.1 release and run the unit tests.
+
+Continue toward this objective in the next useful checkpoint.
+Validate progress before claiming completion.
+Only call task_complete when this objective is fully achieved and verified.
+If more work remains, do not call task_complete. Keep working.

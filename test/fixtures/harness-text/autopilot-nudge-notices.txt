@@ -1,0 +1,31 @@
+<current_datetime>2026-01-01T00:00:00.000Z</current_datetime>
+
+<tools_changed_notice>
+New tools available: task_complete
+
+Tools no longer available: exit_plan_mode
+
+Important: Do not attempt to call tools that are no longer available unless you've been notified that they're available again.
+</tools_changed_notice>
+
+You have not yet marked the task as complete using the task_complete tool. If you were planning, stop planning and start implementing. You aren't done until you have fully completed the task.
+
+IMPORTANT: Do NOT call task_complete if:
+- You have open questions or ambiguities - make good decisions and keep working
+- You encountered an error - try to resolve it or find an alternative approach
+- There are remaining steps - complete them first
+
+Keep working autonomously until the task is truly finished, then call task_complete.
+
+<reminder>
+Consider updating plan.md to reflect current progress and next steps.
+</reminder>
+<reminder>
+<sql_tables>Available tables: todos, todo_deps</sql_tables>
+</reminder>
+<reminder>
+<todo_status>
+Todos: 4 done (4 total)
+Use sql tool to query ready todos and update status as you work.
+</todo_status>
+</reminder>

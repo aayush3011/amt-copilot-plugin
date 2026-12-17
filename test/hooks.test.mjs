@@ -5,16 +5,24 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  HOOK_LIMITS, extractAssistantText, normalizeEvent, normalizeHook, promptParts, redactSecrets,
+  HOOK_LIMITS, extractAssistantText, isHarnessPrompt, normalizeEvent, normalizeHook, promptParts, redactSecrets,
   runHook, sanitizeMessage, stripMemoryContext, truncateMiddleUtf8, truncateUtf8,
 } from '../src/hooks.mjs';
-import { QUEUE_LIMITS, flushCaptures, queueDirectory } from '../src/capture-queue.mjs';
+import { QUEUE_LIMITS, clearCaptureQueue, flushCaptures, queueDirectory } from '../src/capture-queue.mjs';
 import { flushTelemetry, telemetryCommand, TELEMETRY_NOTICE, TELEMETRY_NOTICE_VERSION } from '../src/telemetry.mjs';
 
 const fixtureRoot = new URL('./fixtures/harnesses/', import.meta.url);
 const native = Object.fromEntries(await Promise.all(
   ['claude', 'codex', 'copilot', 'vscode'].map(async harness => [
     harness, JSON.parse(await readFile(new URL(`${harness}.json`, fixtureRoot), 'utf8')),
+  ]),
+));
+// Host prompts as the Copilot CLI and the early installation guides produced them: the nudges are real
+// events with their dates replaced; the review and objective prompts follow the CLI's templates.
+const hostPrompts = Object.fromEntries(await Promise.all(
+  ['autopilot-nudge', 'autopilot-nudge-notices', 'autopilot-nudge-control', 'autopilot-objective-nudge',
+    'completion-review', 'cleanup-prompt'].map(async name => [
+    name, await readFile(new URL(`./fixtures/harness-text/${name}.txt`, import.meta.url), 'utf8'),
   ]),
 ));
 const memory = 'Use small, focused tests.';
@@ -45,14 +53,19 @@ async function setup(t, options = {}) {
   const searches = [];
   const redeems = [];
   const logs = [];
+  // Every delivered request in order: a batch of turns is 'capture', the end of a conversation 'close'.
+  const order = [];
+  const closes = [];
   // Every delivered turn, flattened from its batch request.
   const record = (turn, settings) => {
     requests.push({ turn, options: settings });
+    order.push('capture');
     for (const item of turn.items ?? [turn]) captures.push({ thread_id: turn.thread_id, role: item.role, content: item.content });
   };
   const client = {
     config: { stateDir: join(dir, 'state'), gatewayBase: 'https://memory.example.test' },
     async capture(turn, settings) { record(turn, settings); return { ok: true }; },
+    async closeThread(thread, settings) { closes.push({ thread, ...settings }); order.push('close'); return { kind: 'close_thread' }; },
     async captureIdentity() { return { binding, generation, tenantId: 'fixture-tenant', accountBound: true }; },
     async search(query, topK) { searches.push({ query, topK }); return { items: [{ content: memory }] }; },
     async redeem(code) { redeems.push(code); return { ok: true }; },
@@ -67,7 +80,7 @@ async function setup(t, options = {}) {
     client, env: {}, logger: message => logs.push(message), protection: sealing,
     launchFlush: async ({ force } = {}) => { launches++; await drain({ force }); }, ...options, ...input,
   });
-  return { dir, client, captures, requests, searches, redeems, logs, call, drain, record, launches: () => launches };
+  return { dir, client, captures, requests, closes, order, searches, redeems, logs, call, drain, record, launches: () => launches };
 }
 
 async function queuedFiles(s) {
@@ -388,6 +401,36 @@ test('sanitization strips nested and unterminated runtime/reference/thought enve
   assert.equal(sanitizeMessage('Base directory for this skill: /some/path\nInstructions.'), '');
   assert.equal(sanitizeMessage('/fix Focus on the tests'), '/fix Focus on the tests');
   assert.equal(sanitizeMessage(null), '');
+});
+
+test('host prompts are dropped however they are wrapped, while messages that only mention them are kept', () => {
+  for (const [name, text] of Object.entries(hostPrompts)) {
+    for (const variant of [text, text.replace(/\n/g, '\r\n'), `<system_reminder>Runtime note.</system_reminder>\n${text}`]) {
+      assert.equal(isHarnessPrompt(variant), true, name);
+      assert.equal(sanitizeMessage(variant), '', name);
+    }
+  }
+  // The cleanup prompt is usually pasted inside a longer message, which goes with it.
+  const pasted = `Update the getting-started doc with this new prompt\n\n${hostPrompts['cleanup-prompt']}\n\nAnd mention the app flow.`;
+  assert.equal(isHarnessPrompt(pasted), true);
+  assert.equal(sanitizeMessage(pasted), '');
+  // A message that quotes part of one, as this one's author does, is an ordinary message.
+  for (const text of [
+    'Drop the old cleanup prompt ("Before doing anything else, ask me exactly this and wait for my reply…") from capture.',
+    'I am upgrading the Copilot memory plugin from the old "amt-memory" to the new "memory-house". Any steps to take?',
+    'The verifier opens with "Independently verify whether this autopilot objective has been fully satisfied…" and an <objective> block.',
+    'You have not yet marked the task as complete using the task_complete tool. Why does the CLI say this?',
+    'Active autopilot objective: ship the release. Continue toward this objective in the next useful checkpoint.',
+    'Please independently verify the objective, then mark the task as complete.',
+  ]) {
+    assert.equal(isHarnessPrompt(text), false, text);
+    assert.equal(sanitizeMessage(text), text);
+  }
+  assert.equal(sanitizeMessage('Keep this.\n<recent_tool_evidence>\n$ npm test\nok\n</recent_tool_evidence>'), 'Keep this.');
+  assert.equal(sanitizeMessage('<recent_tool_evidence>$ npm test</recent_tool_evidence>'), '');
+  assert.equal(isHarnessPrompt(undefined), false);
+  assert.equal(isHarnessPrompt(''), false);
+  assert.equal(isHarnessPrompt(`${'Active autopilot objective:\n'.repeat(40_000)}done`), false);
 });
 
 test('secret redaction covers credentials and keys without claiming exhaustive DLP', () => {
@@ -1426,4 +1469,195 @@ test('a long prompt is queued as ordered user parts before the reply; the query 
   assert.ok(s.captures[3].content.startsWith('rrr'));
   assert.ok(s.searches[0].query.endsWith(question) && Buffer.byteLength(s.searches[0].query) <= HOOK_LIMITS.queryBytes);
   assert.match(s.logs.join('\n'), /capture:user:queued:3-parts/);
+});
+
+const marks = async s => {
+  try {
+    return (await readdir(queueDirectory(s.client.config.stateDir))).filter(name => /^skip-reply-[a-f\d]{64}\.json$/.test(name));
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+};
+
+function conversation(s, harness, session) {
+  const key = harness === 'copilot' ? 'sessionId' : 'session_id';
+  return {
+    prompt: text => s.call({ harness, event: 'user-prompt', payload: { [key]: session, prompt: text } }),
+    stop: extra => s.call({ harness, event: 'assistant-stop', payload: { [key]: session, ...extra } }),
+  };
+}
+
+test('the reply to a dropped host prompt is dropped too; the next prompt and reply are captured as usual', async t => {
+  const s = await setup(t);
+  const { prompt, stop } = conversation(s, 'claude', 'host-prompt');
+  await prompt(hostPrompts['cleanup-prompt']);
+  assert.equal((await marks(s)).length, 1);
+  await stop({ last_assistant_message: 'May I run the commands for you?' });
+  assert.deepEqual(s.captures, []);
+  assert.equal((await marks(s)).length, 0);
+  await prompt('Prefer focused tests.');
+  await stop({ last_assistant_message: answer });
+  assert.deepEqual(s.captures.map(turn => [turn.role, turn.content]), [['user', 'Prefer focused tests.'], ['agent', answer]]);
+  assert.match(s.logs.join('\n'), /capture:user:skipped:host-prompt/);
+  assert.match(s.logs.join('\n'), /capture:agent:skipped:host-prompt/);
+  assert.equal((await queuedFiles(s)).length, 0);
+  // Live capture sends no event times: the engine times each turn when it is written.
+  assert.ok(s.requests.every(({ turn }) => turn.items.every(item => Object.keys(item).every(key => ['role', 'content'].includes(key)))));
+});
+
+test('a dropped host prompt never recalls, and its reply is not read from the transcript', async t => {
+  const s = await setup(t);
+  const path = join(s.dir, 'copilot.jsonl');
+  await copyFile(new URL('copilot.jsonl', fixtureRoot), path);
+  const { prompt, stop } = conversation(s, 'copilot', 'host-transcript');
+  const transform = text => s.call({
+    harness: 'copilot', event: 'prompt-transform', payload: { sessionId: 'host-transcript', prompt: text, transformedPrompt: text },
+  });
+  const review = hostPrompts['completion-review'];
+  assert.deepEqual(await prompt(review), {});
+  assert.deepEqual(await transform(review), {});
+  assert.equal(s.searches.length, 0);
+  await stop({ transcriptPath: path });
+  assert.deepEqual(s.captures, []);
+  assert.ok(s.logs.every(line => !/transcript|awaiting-transcript-flush/.test(line)));
+  // The conversation still recalls for its first real prompt and captures its reply.
+  await prompt('Prefer focused tests.');
+  assert.match((await transform('Prefer focused tests.')).modifiedTransformedPrompt, /small, focused tests/);
+  assert.equal(s.searches.length, 1);
+  await stop({ transcriptPath: path });
+  assert.deepEqual(s.captures.map(turn => [turn.role, turn.content]), [['user', 'Prefer focused tests.'], ['agent', answer]]);
+});
+
+test('a host prompt whose reply never comes does not swallow a later reply', async t => {
+  let time = Date.now();
+  const s = await setup(t, { now: () => time });
+  const { prompt, stop } = conversation(s, 'claude', 'no-reply');
+  await prompt(hostPrompts['autopilot-objective-nudge']);
+  await prompt('Prefer focused tests.');
+  await stop({ last_assistant_message: answer });
+  assert.deepEqual(s.captures.map(turn => turn.role), ['user', 'agent']);
+
+  // A prompt that capture drops for another reason also ends the mark, and so does time.
+  await prompt(hostPrompts['autopilot-nudge']);
+  await prompt('The user explicitly invoked the "/mh-show" skill.');
+  await stop({ last_assistant_message: 'Opened the canvas.' });
+  assert.equal(s.captures.at(-1).content, 'Opened the canvas.');
+  await prompt(hostPrompts['autopilot-nudge']);
+  time += QUEUE_LIMITS.replyMarkMs + 1000;
+  await stop({ last_assistant_message: 'A late reply.' });
+  assert.equal(s.captures.at(-1).content, 'A late reply.');
+  assert.equal((await marks(s)).length, 0);
+});
+
+test('a dropped host prompt marks only its own conversation, and only while signed in', async t => {
+  const s = await setup(t);
+  const one = conversation(s, 'claude', 'one');
+  const two = conversation(s, 'claude', 'two');
+  await one.prompt(hostPrompts['autopilot-nudge']);
+  await two.stop({ last_assistant_message: 'Reply in another conversation.' });
+  assert.deepEqual(s.captures.map(turn => turn.content), ['Reply in another conversation.']);
+  await one.stop({ last_assistant_message: 'Reply to the nudge.' });
+  assert.equal(s.captures.length, 1);
+
+  const signedOut = await setup(t);
+  signedOut.client.captureIdentity = async () => null;
+  await conversation(signedOut, 'claude', 'out').prompt(hostPrompts['autopilot-nudge']);
+  assert.deepEqual(await marks(signedOut), []);
+  assert.match(signedOut.logs.join('\n'), /capture:user:skipped:not-signed-in/);
+});
+
+test('the reply mark holds no content, is private to the user and goes with the queue at sign-out', async t => {
+  const s = await setup(t);
+  await conversation(s, 'claude', 'SECRET_SESSION_ID').prompt(hostPrompts['cleanup-prompt']);
+  const [name] = await marks(s);
+  const path = join(queueDirectory(s.client.config.stateDir), name);
+  const raw = await readFile(path, 'utf8');
+  assert.deepEqual(Object.keys(JSON.parse(raw)).sort(), ['at', 'version']);
+  assert.ok(!/SECRET_SESSION_ID|amt-memory|cleanup/.test(`${name}${raw}`));
+  if (process.platform !== 'win32') assert.equal((await lstat(path)).mode & 0o777, 0o600);
+  await clearCaptureQueue(s.client.config.stateDir);
+  assert.deepEqual(await marks(s), []);
+});
+
+test('session end closes the conversation, once its turns were delivered, and never before', async t => {
+  let time = Date.now();
+  const s = await setup(t, { now: () => time });
+  let failing = false;
+  s.client.capture = async (turn, settings) => {
+    if (failing) throw Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' });
+    s.record(turn, settings);
+    return {};
+  };
+  const { prompt, stop } = conversation(s, 'claude', 'close-me');
+  await prompt('Prefer focused tests.');
+  await stop({ last_assistant_message: answer });
+  await s.call({ harness: 'claude', event: 'session-end', payload: { session_id: 'close-me', hook_event_name: 'SessionEnd' } });
+  assert.deepEqual(s.order, ['capture', 'capture', 'close']);
+  assert.equal(s.closes.length, 1);
+  assert.equal(s.closes[0].thread, 'mh:claude:close-me');
+  assert.match(s.closes[0].idempotencyKey, /^mh-close-[a-f\d]{64}$/);
+  assert.equal(s.closes[0].binding, binding);
+  assert.equal((await queuedFiles(s)).length, 0);
+  assert.match(s.logs.join('\n'), /capture:close:queued/);
+
+  // While delivery fails nothing is closed; the next sender sends the turns, then the close.
+  s.order.length = 0;
+  s.closes.length = 0;
+  failing = true;
+  const other = conversation(s, 'claude', 'offline');
+  await other.prompt('Prefer focused tests.');
+  await s.call({ harness: 'claude', event: 'session-end', payload: { session_id: 'offline', hook_event_name: 'SessionEnd' } });
+  assert.deepEqual(s.order, []);
+  assert.equal((await queuedFiles(s)).length, 2);
+  failing = false;
+  await s.call({ harness: 'claude', event: 'session-start', payload: { session_id: 'next', hook_event_name: 'SessionStart' } });
+  assert.deepEqual(s.order, ['capture', 'close']);
+  assert.deepEqual(s.closes.map(close => close.thread), ['mh:claude:offline']);
+  assert.equal((await queuedFiles(s)).length, 0);
+});
+
+test('session end queues no close without a sign-in, for a subagent or when the host sends no session', async t => {
+  const signedOut = await setup(t);
+  signedOut.client.captureIdentity = async () => null;
+  await signedOut.call({ harness: 'claude', event: 'session-end', payload: { session_id: 'out', hook_event_name: 'SessionEnd' } });
+  assert.deepEqual(await queuedFiles(signedOut), []);
+  assert.match(signedOut.logs.join('\n'), /capture:close:skipped:not-signed-in/);
+
+  const s = await setup(t);
+  await s.call({ harness: 'claude', event: 'session-end', payload: { session_id: 'sub', hook_event_name: 'SessionEnd', agent_id: 'worker-1' } });
+  await s.call({ harness: 'claude', event: 'session-end', payload: { hook_event_name: 'SessionEnd' } });
+  assert.deepEqual(s.closes, []);
+  assert.deepEqual(await queuedFiles(s), []);
+});
+
+test('a sessionEnd that older Copilot builds fire after every response does not close the conversation', async t => {
+  const s = await setup(t);
+  const { prompt, stop } = conversation(s, 'copilot', 'per-response');
+  const end = reason => s.call({
+    harness: 'copilot', event: 'session-end', payload: { sessionId: 'per-response', timestamp: 1, cwd: '/work', ...(reason ? { reason } : {}) },
+  });
+  for (const reason of ['complete', 'error', 'Complete']) {
+    await prompt('Prefer focused tests.');
+    await stop({ last_assistant_message: answer });
+    await end(reason);
+  }
+  assert.deepEqual(s.closes, []);
+  assert.equal((await queuedFiles(s)).length, 0);
+  assert.match(s.logs.join('\n'), /capture:close:skipped:session-continues/);
+  // The reasons that end a session close it, and so does a host that reports none.
+  for (const reason of ['user_exit', 'abort', 'timeout', undefined]) await end(reason);
+  assert.equal(s.closes.length, 4);
+  // Claude Code names why it ended; none of its reasons is a per-response one.
+  await s.call({ harness: 'claude', event: 'session-end', payload: { session_id: 'claude-end', hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } });
+  assert.equal(s.closes.at(-1).thread, 'mh:claude:claude-end');
+});
+
+test('a session that ends while a host prompt awaits its reply leaves no mark behind', async t => {
+  const s = await setup(t);
+  const { prompt } = conversation(s, 'claude', 'ended');
+  await prompt(hostPrompts['autopilot-nudge']);
+  assert.equal((await marks(s)).length, 1);
+  await s.call({ harness: 'claude', event: 'session-end', payload: { session_id: 'ended', hook_event_name: 'SessionEnd' } });
+  assert.deepEqual(await marks(s), []);
 });

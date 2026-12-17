@@ -66,7 +66,7 @@ test('capture and search expose only narrow request bodies and Bearer authentica
   await f.client.search('query', 50);
   assert.equal(JSON.parse(f.calls[2].body).top_k, 50);
   assert.ok(f.calls.every(call => call.headers.Authorization === 'Bearer fake-access-1'));
-  assert.deepEqual(Object.keys(f.client).sort(), ['capture', 'captureIdentity', 'config', 'getAccessToken', 'getMemories', 'login', 'logout', 'recordAccount', 'search', 'status', 'telemetryEnrollment', 'telemetryReview', 'telemetrySubmit']);
+  assert.deepEqual(Object.keys(f.client).sort(), ['capture', 'captureIdentity', 'closeThread', 'closeThreadStatus', 'config', 'getAccessToken', 'getMemories', 'login', 'logout', 'recordAccount', 'search', 'status', 'telemetryEnrollment', 'telemetryReview', 'telemetrySubmit']);
   await f.client.search('query');
   assert.equal(JSON.parse(f.calls[3].body).top_k, 5);
 });
@@ -118,6 +118,69 @@ test('batched capture keeps turn order, carries an idempotency key and is bound 
   assert.match((await f.client.logout()).message, /unsent captured turns discarded/);
   assert.equal(await f.client.captureIdentity(), null);
   assert.deepEqual((await readdir(queueDirectory(f.config.stateDir))).filter(name => name.endsWith('.json')), []);
+});
+
+test('closing a conversation posts to its encoded route with no body, an idempotency key and the queuing account', async t => {
+  const f = await fixture(t);
+  await f.signIn();
+  const identity = await f.client.captureIdentity();
+  f.handler(() => json({ request_id: 'close-1', kind: 'close_thread', status: 'queued' }, 202));
+  const job = await f.client.closeThread('mh:claude:session-1', { idempotencyKey: 'mh-close-abc', binding: identity.binding });
+  assert.equal(job.kind, 'close_thread');
+  const [call] = f.calls;
+  assert.equal(call.url, `${f.config.gatewayBase}/threads/mh%3Aclaude%3Asession-1/close`);
+  assert.equal(call.method, 'POST');
+  assert.equal(call.body, undefined);
+  assert.equal(call.headers['Idempotency-Key'], 'mh-close-abc');
+  assert.equal(call.headers.Authorization, 'Bearer fake-access-1');
+  assert.equal('Content-Type' in call.headers, false);
+  await assert.rejects(f.client.closeThread('mh:claude:session-1', { binding: 'f'.repeat(64) }), { code: 'NOT_SIGNED_IN' });
+  for (const thread of ['', 'a/b', 'a?b', 'a#b', 'a\\b', 'x'.repeat(257)]) {
+    await assert.rejects(f.client.closeThread(thread), { code: 'INVALID_PAYLOAD' });
+  }
+  await assert.rejects(f.client.closeThread('test', { idempotencyKey: 'not a key' }), { code: 'INVALID_PAYLOAD' });
+  assert.equal(f.calls.length, 1);
+  // A gateway without the route says so by status alone, and its text is never kept.
+  f.handler(() => json({ error: 'fixture-provider-secret' }, 404));
+  const failure = await f.client.closeThread('test').then(() => assert.fail('the close must fail'), error => error);
+  assert.equal(failure.status, 404);
+  assert.doesNotMatch(failure.message, /fixture-provider-secret/);
+});
+
+test('a close request\'s status is read from its encoded route as data, and a request the gateway does not know is a coded 404', async t => {
+  const f = await fixture(t);
+  await f.signIn();
+  const identity = await f.client.captureIdentity();
+  const failed = { request_id: 'close-1', kind: 'close_thread', status: 'failed', error: { code: 'episodes_pending', message: 'fixture-provider-secret' } };
+  f.handler(() => json(failed));
+  // A close whose job failed is the record itself, not an error.
+  assert.deepEqual(await f.client.closeThreadStatus('mh:claude:session-1', 'close-1', { binding: identity.binding }), failed);
+  const [call] = f.calls;
+  assert.equal(call.url, `${f.config.gatewayBase}/threads/mh%3Aclaude%3Asession-1/close/close-1`);
+  assert.equal(call.method, 'GET');
+  assert.equal(call.body, undefined);
+  assert.equal(call.headers.Authorization, 'Bearer fake-access-1');
+  assert.equal('Idempotency-Key' in call.headers, false);
+
+  await assert.rejects(f.client.closeThreadStatus('mh:claude:session-1', 'close-1', { binding: 'f'.repeat(64) }), { code: 'NOT_SIGNED_IN' });
+  for (const [thread, request] of [['', 'close-1'], ['a/b', 'close-1'], ['test', ''], ['test', 'a/b'], ['test', 'not an id'], ['test', '.'], ['test', '..'],
+    ['test', 'x'.repeat(129)], ['test', undefined]]) {
+    await assert.rejects(f.client.closeThreadStatus(thread, request), { code: 'INVALID_PAYLOAD' });
+  }
+  assert.equal(f.calls.length, 1);
+
+  // An unknown or expired request says so by its code; a gateway without the route by status alone.
+  f.handler(() => json({ code: 'request_not_found', error: 'fixture-provider-secret' }, 404));
+  const unknown = await f.client.closeThreadStatus('test', 'close-1').then(() => assert.fail('the read must fail'), error => error);
+  assert.deepEqual([unknown.status, unknown.problem], [404, 'request_not_found']);
+  assert.doesNotMatch(unknown.message, /fixture-provider-secret/);
+  f.handler(() => json({ error: 'fixture-provider-secret' }, 404));
+  const absent = await f.client.closeThreadStatus('test', 'close-1').then(() => assert.fail('the read must fail'), error => error);
+  assert.deepEqual([absent.status, absent.problem], [404, undefined]);
+  // The replay of a close that failed is an error that names its request and code.
+  f.handler(() => json(failed, 503));
+  const replayed = await f.client.closeThread('test', { idempotencyKey: 'mh-close-abc' }).then(() => assert.fail('the close must fail'), error => error);
+  assert.deepEqual([replayed.status, replayed.requestFailure], [503, { code: 'episodes_pending', requestId: 'close-1' }]);
 });
 
 test('queued captures stay with the account across sign-ins, and a sign-out ends them', async t => {
@@ -316,21 +379,61 @@ test('memory listing uses the existing GET route with encoded repeated filters a
   const f = await fixture(t);
   await f.signIn();
   f.handler(() => json({ items: [], count: 0, next_cursor: null, has_more: false }));
-  assert.deepEqual(await f.client.getMemories(), { items: [], count: 0, has_more: false });
+  assert.deepEqual(await f.client.getMemories(), { items: [], count: 0, has_more: false, next_cursor: null });
   assert.equal(f.calls[0].url, `${f.config.gatewayBase}/memories?page_size=50`);
-  await f.client.getMemories({ recent_k: 200, memory_types: ['fact', 'procedural', 'fact'], include_superseded: true });
+  // Listing alone accepts insights, and a cursor continues the listing with the same filters.
+  await f.client.getMemories({ memory_types: ['fact', 'procedural', 'fact', 'insight'], include_superseded: true, cursor: 'position-50' });
   const filtered = new URL(f.calls[1].url);
   assert.equal(filtered.pathname, '/inference/memory/memories');
   assert.deepEqual([...filtered.searchParams], [
-    ['page_size', '50'], ['memory_types', 'fact'], ['memory_types', 'procedural'], ['include_superseded', 'true'],
+    ['page_size', '50'], ['memory_types', 'fact'], ['memory_types', 'procedural'], ['memory_types', 'insight'],
+    ['include_superseded', 'true'], ['cursor', 'position-50'],
   ]);
-  await f.client.getMemories({ recent_k: 20, memory_types: ['episodic'] });
-  assert.equal(f.calls[2].url, `${f.config.gatewayBase}/memories?page_size=20&memory_types=episodic`);
+  await f.client.getMemories({ memory_types: ['episodic'] });
+  assert.equal(f.calls[2].url, `${f.config.gatewayBase}/memories?page_size=50&memory_types=episodic`);
   assert.equal(f.calls.length, 3);
   assert.ok(f.calls.every(call => call.method === 'GET' && call.body === undefined && call.headers.Authorization === 'Bearer fake-access-1'));
 });
 
-test('memory listing follows the gateway cursor with a fixed page size up to the requested count', async t => {
+test('memory listing sends a trimmed content search with its filters, and names the query fields a gateway refused', async t => {
+  const f = await fixture(t);
+  await f.signIn();
+  f.handler(() => json({ items: [], count: 0, next_cursor: null, has_more: false }));
+  await f.client.getMemories({ memory_types: ['fact'], content_contains: '  Release  Notes\n', cursor: 'position-50' });
+  assert.deepEqual([...new URL(f.calls[0].url).searchParams], [
+    ['page_size', '50'], ['memory_types', 'fact'], ['content_contains', 'Release  Notes'], ['cursor', 'position-50'],
+  ]);
+  // The limit counts characters, not bytes, of the trimmed text.
+  await f.client.getMemories({ content_contains: `  ${'€'.repeat(4096)}  ` });
+  assert.equal(new URL(f.calls[1].url).searchParams.get('content_contains'), '€'.repeat(4096));
+  for (const content_contains of ['', '   ', '\n\t', '€'.repeat(4097), 5, null, ['text']]) {
+    await assert.rejects(f.client.getMemories({ content_contains }), { code: 'INVALID_PAYLOAD' });
+  }
+  assert.equal(f.calls.length, 2);
+
+  // A gateway from before the filter refuses it as an unknown query field. Only that name is kept: not the
+  // gateway's text, nor other fields' names that are no plain identifiers, nor errors about anything else.
+  f.handler(() => new Response(JSON.stringify({
+    type: 'about:blank', status: 422, code: 'invalid_request', errors: [
+      { loc: ['query', 'content_contains'], type: 'extra_forbidden', msg: 'fixture-provider-secret' },
+      { loc: ['query', 'not an identifier!'], type: 'extra_forbidden', msg: 'x' },
+      { loc: ['body', 'content_contains'], type: 'extra_forbidden', msg: 'x' },
+      { loc: ['query', 'page_size'], type: 'int_parsing', msg: 'x' },
+    ],
+  }), { status: 422, headers: { 'Content-Type': 'application/problem+json' } }));
+  const refused = await f.client.getMemories({ content_contains: 'text' }).then(() => assert.fail('the listing must fail'), error => error);
+  assert.equal(refused.code, 'HTTP_ERROR');
+  assert.equal(refused.status, 422);
+  assert.equal(refused.problem, 'invalid_request');
+  assert.deepEqual(refused.extraForbidden, ['content_contains']);
+  assert.doesNotMatch(refused.message, /fixture-provider-secret/);
+  f.handler(() => json({ code: 'invalid_cursor' }, 422));
+  const stale = await f.client.getMemories({ content_contains: 'text', cursor: 'old' }).then(() => assert.fail('the listing must fail'), error => error);
+  assert.equal(stale.problem, 'invalid_cursor');
+  assert.equal(stale.extraForbidden, undefined);
+});
+
+test('memory listing returns one page with its cursor, and a cursor continues from where it stopped', async t => {
   const f = await fixture(t);
   await f.signIn();
   const stored = Array.from({ length: 130 }, (_, index) => ({ id: `memory-${index}`, content: `Note ${index}.` }));
@@ -344,39 +447,34 @@ test('memory listing follows the gateway cursor with a fixed page size up to the
     const more = offset + size < stored.length;
     return json({ items, count: items.length, next_cursor: more ? `position-${offset + size}` : null, has_more: more });
   });
-  const all = await f.client.getMemories({ recent_k: 200 });
-  assert.deepEqual(all, { items: stored, count: 130, has_more: false });
-  assert.deepEqual(pages.map(query => query.find(([key]) => key === 'cursor')?.[1] ?? null), [null, 'position-50', 'position-100']);
-  assert.ok(pages.every(query => query[0][0] === 'page_size' && query[0][1] === '50'));
-  pages.length = 0;
-  const window = await f.client.getMemories({ recent_k: 70 });
-  assert.equal(pages.length, 2);
-  assert.deepEqual(window.items, stored.slice(0, 70));
-  assert.equal(window.count, 70);
-  assert.equal(window.has_more, true);
-  pages.length = 0;
-  const sample = await f.client.getMemories();
+  const first = await f.client.getMemories();
+  assert.deepEqual(first, { items: stored.slice(0, 50), count: 50, has_more: true, next_cursor: 'position-50' });
   assert.equal(pages.length, 1);
-  assert.equal(sample.count, 50);
-  assert.equal(sample.has_more, true);
-  pages.length = 0;
-  f.handler(url => {
-    pages.push(url);
-    return pages.length === 1
-      ? json({ items: [{ content: 'First page.' }], count: 1, next_cursor: 'position-1', has_more: true })
-      : json({ error: 'fake-server-secret' }, 503);
-  });
-  await assert.rejects(f.client.getMemories({ recent_k: 100, memory_types: ['fact'] }), error =>
+  const second = await f.client.getMemories({ cursor: first.next_cursor });
+  assert.deepEqual(second.items, stored.slice(50, 100));
+  assert.equal(second.next_cursor, 'position-100');
+  const last = await f.client.getMemories({ cursor: second.next_cursor });
+  assert.deepEqual(last, { items: stored.slice(100), count: 30, has_more: false, next_cursor: null });
+  // One request per call, every one at the gateway's page size.
+  assert.equal(pages.length, 3);
+  assert.ok(pages.every(query => query[0][0] === 'page_size' && query[0][1] === '50'));
+  assert.deepEqual(pages.map(query => query.find(([key]) => key === 'cursor')?.[1] ?? null), [null, 'position-50', 'position-100']);
+
+  // A page can be short while more remain; the flag, not the size, says whether to offer more.
+  f.handler(() => json({ items: [{ content: 'Only one.' }], count: 1, next_cursor: 'position-1', has_more: true }));
+  assert.deepEqual(await f.client.getMemories(), { items: [{ content: 'Only one.' }], count: 1, has_more: true, next_cursor: 'position-1' });
+
+  f.handler(() => json({ error: 'fake-server-secret' }, 503));
+  await assert.rejects(f.client.getMemories({ cursor: 'position-1', memory_types: ['fact'] }), error =>
     error.status === 503 && !error.message.includes('fake-server-secret'));
-  assert.equal(pages.length, 2);
-  assert.deepEqual([...new URL(pages[1]).searchParams], [['page_size', '50'], ['memory_types', 'fact'], ['cursor', 'position-1']]);
 });
 
 test('memory listing validates filters and rejects identity or endpoint overrides before auth or network', async t => {
   const f = await fixture(t);
-  for (const options of [null, [], { recent_k: null }, { recent_k: 0 }, { recent_k: 201 }, { recent_k: '50' }, { recent_k: 1.5 },
-    { memory_types: ['unknown'] }, { memory_types: 'fact' }, { memory_types: Array(4).fill('fact') },
-    { scopes: ['scope:one'] }, { include_superseded: 'true' }, { page_size: 10 }, { cursor: 'position-1' },
+  for (const options of [null, [], { recent_k: 50 }, { recent_k: 1 },
+    { memory_types: ['unknown'] }, { memory_types: 'fact' }, { memory_types: Array(5).fill('fact') },
+    { scopes: ['scope:one'] }, { include_superseded: 'true' }, { page_size: 10 },
+    { cursor: '' }, { cursor: 5 }, { cursor: null }, { cursor: 'x'.repeat(8193) },
     { token: 'fake-secret' }, { user_id: 'other' }, { gatewayBase: 'https://other.example' }, { offset: 50 }]) {
     await assert.rejects(f.client.getMemories(options), { code: 'INVALID_PAYLOAD' });
   }

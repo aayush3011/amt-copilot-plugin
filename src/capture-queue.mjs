@@ -888,6 +888,11 @@ async function advanceClose(context, entry) {
     log(`capture:queue:close-failed:${read.code ?? 'unknown'}`);
   }
   for (; attempts < CLOSE_ATTEMPTS; attempts++) {
+    // Every close that is sent is a new close for the conversation, the first or a retry after a failed job or a
+    // replayed failure, so each is asked about here: a turn can be lost while an earlier close is read or
+    // replayed, and a conversation that lost one is not ended. Loss marks are named by the conversation key of the
+    // entry's header, not by the thread it seals.
+    if (await lostTurn(directory, entry.header.thread, clock)) return 'dropped-turns';
     const key = attempts ? `${keyBase}-${attempts}` : keyBase;
     let accepted;
     try {
@@ -966,8 +971,9 @@ async function sendThread(queue, context) {
         remove(entry);
         if (reason) log(`capture:queue:close-dropped:${reason}`);
       };
-      // A close that was asked for already stays, whatever became of the conversation's later turns. Any other
-      // is dropped for a lost turn, however many follow one another, and for as long as the mark lasts.
+      // A close that was asked for already stays so that its job is read, whatever became of the conversation's
+      // later turns; a new close after that job failed is asked about by advanceClose. Any other is dropped for a
+      // lost turn, however many follow one another, and for as long as the mark lasts, before the entry is opened.
       if (!entry.header.closeCount && await lostTurn(directory, thread, clock)) {
         await finish('dropped-turns');
         continue;
@@ -993,7 +999,7 @@ async function sendThread(queue, context) {
         parked = true;
         continue;
       }
-      if (['unsupported', 'rejected', 'superseded', 'unverifiable', 'gave-up'].includes(outcome)) {
+      if (['unsupported', 'rejected', 'superseded', 'unverifiable', 'gave-up', 'dropped-turns'].includes(outcome)) {
         await finish(outcome);
         continue;
       }

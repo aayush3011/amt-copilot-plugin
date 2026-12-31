@@ -228,6 +228,61 @@ test('a selected scope that is no longer listed is cleared, and failures leave t
   assert.equal(log.errors.at(-1), '');
 });
 
+test('Show more goes on with the filters of the list on show when loading the first page of new filters failed', async () => {
+  const OLD = { search: 'old', memoryTypes: ['fact'], includeSuperseded: true };
+  const NEW = { search: 'new', memoryTypes: ['insight'], includeSuperseded: false };
+  let failing = false;
+  const { api, state, log } = listing({ respond: url => {
+    if (url.searchParams.has('cursor')) return ok(SECOND);
+    if (failing && url.searchParams.get('search') === 'new') return { status: 502, ok: false, json: async () => ({}) };
+    return ok(FIRST);
+  } });
+  const sent = index => new URL(log.requests[index].url, 'http://canvas.invalid').searchParams;
+  state.filters = OLD;
+  await api.load();
+  state.filters = NEW;
+  failing = true;
+  log.errors.length = 0;
+  await api.load();
+  assert.equal(log.errors.length, 1);
+
+  // The list and its cursor are the old ones, so the next page is asked for with the old filters.
+  await api.load({ more: true });
+  const next = sent(2);
+  assert.deepEqual([next.get('cursor'), next.get('search'), next.getAll('memory_types'), next.get('include_superseded'), next.get('search_mode')],
+    ['cursor-1', 'old', ['fact'], 'true', 'local']);
+  assert.equal(state.pages, 2);
+  // What the user is told about the search is about the list on show.
+  assert.match(api.searchNote({ has_more: true, server_search: false }), /^Search covers the memories loaded so far\./);
+  state.filters = { search: '', memoryTypes: [], includeSuperseded: false };
+  assert.match(api.searchNote({ has_more: true, server_search: false }), /^Search covers/);
+
+  // Once the first page of the new filters loads, the list and Show more are theirs.
+  state.filters = NEW;
+  failing = false;
+  await api.load();
+  await api.load({ more: true });
+  const after = sent(log.requests.length - 1);
+  assert.deepEqual([after.get('cursor'), after.get('search'), after.getAll('memory_types'), after.has('include_superseded')],
+    ['cursor-1', 'new', ['insight'], false]);
+});
+
+test('Show more waits for a first page that is loading, whose answer replaces the list the cursor belongs to', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const { api, state, log } = listing({ respond: async () => { calls += 1; if (calls === 2) await gate; return ok(FIRST); } });
+  await api.load();
+  const reload = api.load();
+  assert.equal(state.loading, true);
+  await api.load({ more: true });
+  assert.equal(log.requests.length, 2);
+  release();
+  await reload;
+  await api.load({ more: true });
+  assert.equal(log.requests.length, 3);
+});
+
 test('the panel offers Show more and insights, and no longer asks how many memories to load', () => {
   const html = renderPanel({ token: 'fixture-token', nonce: 'fixture-nonce' });
   assert.match(html, /<div id="moreRow" class="more-row" hidden><button id="showMore" type="button">Show more<\/button><\/div>/);

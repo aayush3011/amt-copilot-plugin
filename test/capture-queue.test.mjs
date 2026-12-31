@@ -1693,6 +1693,47 @@ test('a close that was asked for already is not dropped for a turn that is lost 
   assert.equal((await lostMarksOf(q)).length, 1);
 });
 
+test('a close whose job failed is not asked for again once a turn of the conversation was lost, and its entry is dropped', async t => {
+  // A failed job, and a request the gateway no longer knows, are the two ways a read ends in a new close.
+  for (const reply of [failedClose('episodes_pending'), async () => { throw problem(404, 'request_not_found'); }]) {
+    const q = await setup(t);
+    acceptCloses(q);
+    q.respondToStatus(running);
+    await q.close('thread-a');
+    await q.flush();
+    // A turn queued after the close is refused for good, which marks the conversation.
+    await q.add('thread-a', 'user', 'BAD');
+    q.respondWith(async () => { throw problemOf(422); });
+    await q.flush({ force: true });
+    assert.equal((await lostMarksOf(q)).length, 1);
+    q.respondToStatus(reply);
+    const logs = [];
+    await q.flush({ force: true, log: message => logs.push(message) });
+    assert.equal(q.closes.length, 1);
+    assert.deepEqual(await q.files(), []);
+    assert.ok(logs.includes('capture:queue:close-dropped:dropped-turns'));
+    // Nothing is read or asked for afterwards: the two reads are the ones made before the entry was dropped.
+    await q.flush({ force: true });
+    assert.deepEqual([q.closes.length, q.statuses.length], [1, 2]);
+    assert.equal((await lostMarksOf(q)).length, 1);
+  }
+});
+
+test('a close that the gateway replays as failed is not sent under the next key when a turn was lost meanwhile', async t => {
+  const q = await setup(t);
+  await q.close('thread-a');
+  q.respondToClose(async () => {
+    // What another hook leaves when it queues turns past the limit while this sender is talking to the gateway.
+    await writeFile(join(queueDirectory(q.stateDir), `lost-${conversationKey(gatewayBase, 'thread-a')}.json`), JSON.stringify({ version: 1, at: Date.now() }));
+    throw finished(503, 'episodes_pending');
+  });
+  const logs = [];
+  const summary = await q.flush({ log: message => logs.push(message) });
+  assert.deepEqual([summary.closed, summary.error, q.closes.length], [0, null, 1]);
+  assert.deepEqual(await q.files(), []);
+  assert.deepEqual(logs.filter(message => message.startsWith('capture:queue:close-')), ['capture:queue:close-failed:episodes_pending', 'capture:queue:close-dropped:dropped-turns']);
+});
+
 test('loss marks hold no content, go with a sign-out, and stay bounded: expired, damaged and the oldest give way', async t => {
   const q = await setup(t);
   await q.add('mh:claude:SECRET_SESSION_ID', 'user', 'BAD');

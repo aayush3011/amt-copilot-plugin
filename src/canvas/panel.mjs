@@ -212,7 +212,7 @@ ${REVIEW_PANEL}
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const ICONS = { personal: '&#9679;', root: '&#9670;', node: '&#9632;', unlisted: '&#9675;', other: '&#9675;' };
-  const state = { data: null, selected: null, filters: { search: '', memoryTypes: [], includeSuperseded: false },
+  const state = { data: null, selected: null, filters: { search: '', memoryTypes: [], includeSuperseded: false }, listed: null,
     version: 0, pages: 0, loading: false, loadingMore: false };
 
   function rowFor(scope) {

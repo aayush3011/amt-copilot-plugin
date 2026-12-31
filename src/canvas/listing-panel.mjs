@@ -4,7 +4,8 @@
 //
 // The server shapes every page on its own. Show more asks for the page after the last one, sending the scopes
 // already shown so that their rows stay in the tree, and how the last page was searched, so that the listing
-// goes on as it began. mergeCanvasPages adds that page to the list. A
+// goes on as it began. It goes on with the filters of the list on show (state.listed), which are not the filters
+// in state.filters if a reload with new ones failed. mergeCanvasPages adds that page to the list. A
 // reload (Refresh, new filters, an import) starts again from the first page and supersedes any request still
 // running, so a slow response for old filters is never shown.
 export const LISTING_SCRIPT = `
@@ -46,29 +47,39 @@ export const LISTING_SCRIPT = `
     return state.pages <= 1 && !state.loading && !state.loadingMore;
   }
 
+  // The filters the list on show was loaded with. A reload that fails leaves that list, and the cursor that
+  // continues it, on show, so Show more goes on with these filters and not with ones applied since.
+  function listedFilters() {
+    return state.listed ? state.listed.filters : state.filters;
+  }
+
   // What to tell the user about a search. The gateway searches every memory when it applies the text; when it
   // does not (a gateway from before that filter), only the memories already loaded are searched.
   function searchNote(data) {
-    return state.filters.search && data.has_more && !data.server_search
+    return listedFilters().search && data.has_more && !data.server_search
       ? 'Search covers the memories loaded so far. Select Show more to search further back.' : '';
   }
 
-  function query(more) {
+  function query(filters, more) {
     const params = new URLSearchParams();
-    if (state.filters.search) params.set('search', state.filters.search);
-    for (const type of state.filters.memoryTypes) params.append('memory_types', type);
-    if (state.filters.includeSuperseded) params.set('include_superseded', 'true');
+    if (filters.search) params.set('search', filters.search);
+    for (const type of filters.memoryTypes) params.append('memory_types', type);
+    if (filters.includeSuperseded) params.set('include_superseded', 'true');
     if (more) {
       params.set('cursor', state.data.next_cursor);
       // The page after this one is searched as this one was: by the gateway, or here on the memories loaded.
-      if (state.filters.search) params.set('search_mode', state.data.server_search ? 'gateway' : 'local');
+      if (filters.search) params.set('search_mode', state.data.server_search ? 'gateway' : 'local');
       for (const row of state.data.rows) params.append('known_scope', row.scope);
     }
     return params;
   }
 
   async function load({ more = false } = {}) {
-    if (more && (state.loadingMore || !state.data?.next_cursor)) return;
+    // Show more waits for a first page that is loading: its answer replaces the list the cursor belongs to.
+    if (more && (state.loading || state.loadingMore || !state.data?.next_cursor)) return;
+    // A first page is loaded with the filters as they are now. Show more goes on with the ones the list on show
+    // was loaded with, which are not the same if loading the first page of new filters failed.
+    const filters = more ? listedFilters() : state.filters;
     const version = more ? state.version : ++state.version;
     if (more) {
       state.loadingMore = true;
@@ -78,7 +89,7 @@ export const LISTING_SCRIPT = `
     }
     setBusy();
     try {
-      const response = await fetch('/api/memory?' + query(more), { headers: HEADERS, cache: 'no-store' });
+      const response = await fetch('/api/memory?' + query(filters, more), { headers: HEADERS, cache: 'no-store' });
       if (version !== state.version) return;
       if (response.status === 401) {
         showError('Not signed in to Memory House. Run <code>/mh-login</code> in a chat, then select Refresh.');
@@ -88,6 +99,7 @@ export const LISTING_SCRIPT = `
       const page = await response.json();
       if (version !== state.version) return;
       state.data = more ? mergeCanvasPages(state.data, page) : page;
+      if (!more) state.listed = { filters };
       state.pages = more ? state.pages + 1 : 1;
       if (state.selected && !rowFor(state.selected)) state.selected = null;
       showError('');

@@ -1,0 +1,24 @@
+I am upgrading the Copilot memory plugin from the old "amt-memory" to the new "memory-house".
+Help me remove both old and current memory-plugin installations and everything they left behind
+so I have a completely plugin-free clean slate before reinstalling memory-house.
+ 
+Before doing anything else, ask me exactly this and wait for my reply:
+ 
+  "This cleanup deletes a few files under your .copilot folder. May I run the commands for you?
+   Reply yes, or no if you would rather run them yourself."
+ 
+If I reply NO: run nothing at all. Print the steps below as a numbered checklist, with the
+exact command for my operating system on each one so I can copy them, then stop.
+
+If I reply YES: work through the steps in order and report what you find at each one. You
+are authorized to uninstall the plugins, remove their registrations and marketplaces, and
+delete their local data yourself. Do not ask me to perform the uninstall manually.
+
+Steps:
+
+1. Locate the Copilot directory and show which memory plugins are installed:
+
+     macOS/Linux:
+       ls ~/.copilot/installed-plugins/*/
+
+   Report what you find before changing anything.

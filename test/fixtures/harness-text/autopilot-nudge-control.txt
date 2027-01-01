@@ -1,0 +1,12 @@
+This is an internal autopilot control message, not an end-user request. Do not acknowledge it in visible assistant text.
+
+You have not yet marked the task as complete using the task_complete tool. If you were planning, stop planning and start implementing. You aren't done until you have fully completed the task.
+
+IMPORTANT: Do NOT call task_complete if:
+- You have open questions or ambiguities - make good decisions and keep working
+- You encountered an error - try to resolve it or find an alternative approach
+- There are remaining steps - complete them first
+
+If the latest visible end-user request was conversational-only and you already answered it, your entire next response must be exactly one task_complete tool call with a short summary. Do not send assistant text before or after the tool call. Do not inspect the workspace, query session state, query todos, read files, search, run commands, run tests, validate, or continue implementation work.
+
+Keep working autonomously until the task is truly finished, then call task_complete.

@@ -39,6 +39,7 @@ Other OS users, remote machines and headless sessions need their own sign-in. `/
 | `/memory-house:mh-status` | Check your sign-in |
 | `/memory-house:mh-memory` | Search or remember |
 | `/memory-house:mh-show` | Open the canvas (Copilot app) or list recent memories |
+| `/memory-house:mh-export` | Export your memories, personal and shared, to a JSON file |
 | `/memory-house:mh-telemetry` | See or change feedback telemetry (see [Privacy and feedback](#privacy-and-feedback)) |
 
 The `use-memory` skill has no command: the agent loads it during real work and searches when earlier preferences, decisions, fixes or commands could help. Login and logout run only when you ask.
@@ -53,11 +54,11 @@ The agent deletes memories only when you explicitly ask. A note you ask it to re
 
 ## MCP tools
 
-The plugin connects your agent to the Memory House MCP server. Its tools cover your personal memories (search, save, delete and summaries) and shared memory in hierarchies of Spaces (browsing and searching Spaces, invitations and roles, your Private Space, and promoting memories). See [Memory House MCP tools](docs/mcp-tools.md) for the full list and what each tool does.
+The plugin connects your agent to the Memory House MCP server. Its 31 tools cover your personal memories (search, save, close a conversation, delete, summaries and the status of background jobs) and shared memory in hierarchies of Spaces (browsing Spaces, invitations and roles, and reviewing the memories shared into them). See [Memory House MCP tools](docs/mcp-tools.md) for the full list and what each tool does.
 
 ## Automatic memory
 
-**Capture.** Hooks send each of your prompts and the agent's final answer in the main conversation, and Memory House decides what to keep. Tool output and private reasoning aren't sent, and common credentials are filtered. This isn't comprehensive data-loss protection, so enable capture only where your data policy allows sending conversation text to your Memory House deployment. If Memory House is unreachable or your sign-in has expired, turns wait in an encrypted local queue (up to 200 turns or 7 days) and are sent later. Signing out discards them.
+**Capture.** Hooks send each of your prompts and the agent's final answer in the main conversation, and Memory House decides what to keep. Tool output and private reasoning aren't sent, and common credentials are filtered. Text the host writes in your place, such as autopilot's completion-review and continuation prompts, isn't sent either, nor is the reply to it. This isn't comprehensive data-loss protection, so enable capture only where your data policy allows sending conversation text to your Memory House deployment. If Memory House is unreachable or your sign-in has expired, turns wait in an encrypted local queue (up to 200 turns or 7 days) and are sent later. Signing out discards them. When a session ends, the plugin tells Memory House the conversation is over once all its turns are delivered, so its episode is written right away; if Memory House reports that it could not, the plugin asks again the next time you use the agent, up to three times.
 
 **Recall.** On the first prompt of at least 20 characters, Memory House adds up to 10 relevant memories, each with its type and date (and `until YYYY-MM-DD` when a fact has an end date). Conflicting versions are shown together. Nothing is added when nothing relevant is found. Shorter prompts are skipped, and the next qualifying prompt gets the search. There is no automatic search after that; the agent calls the Memory House search tool when it needs more. Optional settings: `MEMORY_HOUSE_TOP_K` (1-20, default 10) and `MEMORY_HOUSE_MIN_RECALL_CHARS` (default 20; `0` turns the minimum off).
 
@@ -65,8 +66,8 @@ The plugin connects your agent to the Memory House MCP server. Its tools cover y
 
 Run `/memory-house:mh-show` or ask to open the Memory House canvas. The side panel shows:
 
-- your memories, personal and from any hierarchy node you can read, with search, type filters and auto-refresh;
-- **Import memory**, which adds recent Copilot or Claude Code sessions and saved memories (text is credential-filtered first);
+- your memories, personal and from any hierarchy node you can read, 50 at a time (**Show more** loads the next page), with a text search across all of them, type filters (including insights) and auto-refresh while the first page is showing;
+- **Import memory**, which adds recent Copilot or Claude Code sessions, each turn with the time it was said, and saved memories (text is credential-filtered first);
 - **Feedback**, for reviewing recalls, rating them and managing telemetry.
 
 It runs locally on `127.0.0.1` using the plugin's sign-in. If it says you're not signed in, run `/memory-house:mh-login` and select **Refresh**. Deleting and promoting memories aren't available from the panel.

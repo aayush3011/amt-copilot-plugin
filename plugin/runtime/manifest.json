@@ -3,11 +3,11 @@
   "version": 1,
   "esbuildVersion": "0.28.2",
   "sources": {
-    ".maintainer/package-lock.json": "dc5bc59a1df09972f73f7a404e521525895e5f90f4ae74287d65dc70208d4937",
-    ".maintainer/package.json": "2b8ac87bfe16ff26079cd6b488dcbb84d09fb14570d8e27e87cf7a920c79a946",
+    ".maintainer/package-lock.json": "6e1d23c017eec78acb1b3a2146980e717fa6f84270e17825047c3fcfca720a1a",
+    ".maintainer/package.json": "5d901295ab3f147389ca935fe3d58a8b26320f8e1840c58436809f957645cdb5",
     ".maintainer/register.mjs": "56f7d079e26c54dc99798b521158cf109d8e40a73ad134a520af65abc901f6b5",
     ".maintainer/resolve.mjs": "b05b0bc024da1a7a9bbdf899305dafc98e54120f7d6ac8eb725aa0e7a209cdd5",
-    "package.json": "78de42453abe8230f2ab1157439aa6bfbc0a0e7d5acb0ad94ad12bc871f36699",
+    "package.json": "2d4738ba1d5656df19bb513d9ad9206e4a43bf4d4270655d90a460a6cefb9a84",
     "scripts/build.mjs": "1957a5b66b438574bc56c2221f849767e90b542db7d54a64c7da433cd9c80a64",
     "scripts/package-files.mjs": "385852446cfb0fd44a82348fdb46037f689c96db9fb6c22a5efba8071951de76",
     "src/auth.mjs": "4bfd518772f8c6fc748bb15f0de80a12078c89a9dab931da7515bd7e4e6c5a80",
@@ -38,12 +38,12 @@
     "src/tenant.mjs": "5df68612dbe96c52362903cfc0beef59ffaa2b80ac553c5f3d4a830d9e21397f"
   },
   "packageFiles": {
-    "plugin.json": "dbd9cec0f74ce53a74d585f0591056b0713cb59e28114e266bb7b0c56e9a1234",
-    "mcp.json": "306cbfb5143ed7e4b83026edbd1767c6e57e40e72c95b76ce018d5ea8b017596",
+    "plugin.json": "e8a970b372632e70d162a02db8cc6139b5a03184a36659b04e5f928d10ab76b8",
+    "mcp.json": "5ef13022bf3b8141fe113a68e19f8168bd33cc14790e54c5014a1726ae084567",
     "deployment.json": "e310424ed578cfc3d010a144c5d627a1618845a3917337e74d843d86ccdce35a",
     "LICENSE": "8154681626f8e050b1daf064ac21aca14202046fb653c24c143a14103ca42d7d",
-    ".claude-plugin/plugin.json": "1c8cdbf6fc15efda6de5022bf3911c7648310061e65909d14b8a97c9dbc6c73c",
-    ".codex-plugin/plugin.json": "fb99f8fe9731cb49297ea2c4727a92f41ff90b8d9cf0c2fa9a0ecd03b90a9eb3",
+    ".claude-plugin/plugin.json": "d4c8cd2f8681439b985bb88a48e95ce03844c87c79bbe046659b7d06e98d163c",
+    ".codex-plugin/plugin.json": "c9ce44c442c6e51bfd6d350bed5cee8f23d430518fa2e1592aa4ed6ceb22d964",
     ".claude/entry.mjs": "f3743751460879c70e323a3247d3d3000e5b2725440f77db68f9867b83bdeb05",
     ".claude/plugin-hooks.json": "65866e8679d032ffadf8f53a6cbafbd4353f94953d63732e4399d1a9b4f2202b",
     ".codex/entry.mjs": "d17800bd2adbf18f3323404a107b10f8c0fd5093b241be02f0391bb74dff526d",
@@ -149,12 +149,12 @@
   ],
   "outputs": {
     "THIRD_PARTY_NOTICES.txt": "b541934107dd0362457abd71995fee51c97ad2070b9bc4a295fd07620c3523ca",
-    "auth.mjs": "fe91b78a8626be5ef54c5ed389136d1783a3b423a513dbda21af8707bc333672",
-    "canvas.mjs": "9f76fea1b33c054edb2869c2269eb3fc72a3a900f63df96fde8e47408fc5b0fc",
-    "flush.mjs": "4c026eeb6dbba003643c89c626c8972cb7c38d814c870d443968f8586fc0f6f7",
-    "hook.mjs": "c3e8b6beeead1f65e896ea92ef33bd211e63582c02a2e53aec6f24c1177eafbb",
-    "memories.mjs": "4175d8ac6037eece7ee81012474f04cf3e4ddd6f755a89dc732b25044c1543c2",
-    "shared-FZHE6DK3.mjs": "2d8df7a5cd0ac58a16fe2698271455e34d40e477bdd4f2479b57758e6771f8ee",
-    "shared-KX572ERN.mjs": "19bfde927d653f87c4b12c3456a3ecfa785f780a2f3ae33d8ade708ff6605aa0"
+    "auth.mjs": "ac8048d1b11c77707f3f5b12c15041cd814dd01734f666f301304037ea7ac572",
+    "canvas.mjs": "5af53ebae5cc8115912617ac1784234adf463105fa88a0a583bb2c1f1891d2e2",
+    "flush.mjs": "d28aba6b98f4440543fa568fc47f9620b19020e3bf3af7a5f14c08d7fe380220",
+    "hook.mjs": "c35ac0706c07abae9c983790ff9b73c17c09fb8b027324bb9f46a9d542b1637b",
+    "memories.mjs": "ceca4efa4ce6c87a9e3926b4fe50bcb2f3a21a365a9d73d28f7127dd9a1c0e0a",
+    "shared-7OROQTGG.mjs": "ab1cc24f023011a53acef5f0e3c510cfa5c2d9cee9a1244ccd044582764b3820",
+    "shared-HKS7VZND.mjs": "7072003ddac3595071b636668d135615148fac6080315feeaf50584192180473"
   }
 }

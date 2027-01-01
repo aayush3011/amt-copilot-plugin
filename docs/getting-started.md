@@ -2,7 +2,7 @@
 
 Memory House gives your coding agent a memory that lasts across sessions. It remembers your preferences, decisions and fixes, brings them back when they help, and can share what you learn with your team through shared hierarchies.
 
-This single file is the whole guide. It matches plugin version **0.16.0**.
+This single file is the whole guide. It matches plugin version **0.17.0**.
 
 > **Availability.** This guide is for the **GitHub Copilot app** (the Copilot CLI works too). The **Claude Code** and **Codex** plugins are not active right now; we will release them soon.
 
@@ -45,7 +45,7 @@ Only the **Source** box and the **Add** button matter here. The other marketplac
 
 You would see **memory-house** marketplace, be added now. Listing all the skills, canvas, and MCP server as part of the plugin.
 
-![The memory-house plugin details: enabled, version 0.16.0, and its skills](assets/getting-started/app-4-plugin-details.png)
+![The memory-house plugin details: enabled, its version, and its skills](assets/getting-started/app-4-plugin-details.png)
 
 
 **Step 3. Install the plugin.** Open **Browse**, search for `memory`, and click **Install** next to **memory-house**. Approve the MCP connection and the hooks when asked.
@@ -62,7 +62,7 @@ You would see **memory-house** marketplace, be added now. Listing all the skills
 ```bash
 copilot plugin marketplace add aayush3011/amt-copilot-plugin
 copilot plugin install memory-house@memory-house-marketplace
-copilot plugin list    # should list memory-house@memory-house-marketplace (v0.16.0)
+copilot plugin list    # should list memory-house@memory-house-marketplace (v0.17.0)
 ```
 
 Then start a new session. In an interactive Copilot CLI session, the same two steps are `/plugin marketplace add …` and `/plugin install …`. Install one copy only: don't also configure a second Memory House MCP server or duplicate hooks.
